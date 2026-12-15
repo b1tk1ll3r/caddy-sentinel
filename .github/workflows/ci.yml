@@ -71,7 +71,7 @@ jobs:
         run: |
           rc=0
           for d in sentinel caddy panel; do
-            (cd "$d" && go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 -tags coraza.disabled_operators.inspectFile ./...) || rc=1
+            (cd "$d" && go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags coraza.disabled_operators.inspectFile ./...) || rc=1
           done
           [ "$rc" = 0 ] || echo "::warning::govulncheck meldet erreichbare Schwachstellen in den go.mod-Versionen – Abhängigkeiten aktualisieren"
           exit "$rc"
@@ -174,7 +174,7 @@ jobs:
           CGO_ENABLED: "1"
         run: |
           set -e
-          run() { (cd "$1" && go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 -tags "$2" ./...); }
+          run() { (cd "$1" && go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags "$2" ./...); }
           run sentinel coraza.disabled_operators.inspectFile
           run caddy coraza.disabled_operators.inspectFile
           run panel "sqlite_omit_load_extension osusergo netgo coraza.disabled_operators.inspectFile"

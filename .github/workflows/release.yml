@@ -54,13 +54,15 @@ jobs:
       # Bekannte Schwachstellen in genau den aufgelösten Versionen. govulncheck
       # meldet nur Schwachstellen, deren betroffene Funktionen tatsächlich
       # erreichbar sind, mit Exit-Code 3 – dann wird nichts gebaut und nichts
-      # veröffentlicht. Tags wie im Release-Build.
+      # veröffentlicht. Tags wie im Release-Build. govulncheck muss die
+      # Go-Version des Codes kennen: v1.1.4 (x/tools v0.29) bricht mit Go 1.27
+      # ab ("unexpected expr: *ast.KeyValueExpr") – bei einem Go-Update mitziehen.
       - name: Schwachstellen (govulncheck)
         env:
           CGO_ENABLED: '1'
         run: |
           set -e
-          run() { (cd "$1" && go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 -tags "$2" ./...); }
+          run() { (cd "$1" && go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -tags "$2" ./...); }
           run sentinel coraza.disabled_operators.inspectFile
           run caddy coraza.disabled_operators.inspectFile
           run panel "sqlite_omit_load_extension osusergo netgo coraza.disabled_operators.inspectFile"
@@ -157,7 +159,7 @@ jobs:
       - name: Schwachstellen (govulncheck)
         run: |
           set -e
-          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           cd client
           "$(go env GOPATH)/bin/govulncheck" ./...
           GOOS=windows "$(go env GOPATH)/bin/govulncheck" ./...
