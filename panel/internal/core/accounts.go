@@ -60,6 +60,9 @@ type accountReq struct {
 	Note     string   `json:"note"`
 	// MustChange: the account holder sets an own password at the next sign-in.
 	MustChange bool `json:"must_change"`
+	// Passwordless: no password at all – the account signs in by e-mail
+	// link or code only (needs the sign-in by e-mail and an address).
+	Passwordless bool `json:"passwordless"`
 }
 
 func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
@@ -74,14 +77,33 @@ func (s *Server) handleAccountCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pw, generated := req.Password, false
-	if pw == "" {
-		pw, generated = generatePassword(), true
+	hash := []byte{}
+	if req.Passwordless {
+		if !strings.Contains(req.Email, "@") {
+			writeErr(w, 400, "Ein Konto ohne Passwort braucht eine E-Mail-Adresse")
+			return
+		}
+		if !s.e.Settings().SelfService.MagicLink {
+			writeErr(w, 400, "Konten ohne Passwort gehen nur mit eingeschalteter Anmeldung per E-Mail (Site-Login & Konten › Self-Service)")
+			return
+		}
+		pw, req.MustChange = "", false
+	} else {
+		if pw == "" {
+			pw, generated = generatePassword(), true
+		}
+		if len(pw) < 10 || len(pw) > maxPasswordBytes {
+			writeErr(w, 400, "Das Passwort muss 10 bis 72 Zeichen haben")
+			return
+		}
+		if !generated {
+			if err := s.e.checkNewPassword(r.Context(), pw, name); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		}
+		hash, _ = bcrypt.GenerateFromPassword([]byte(pw), 11)
 	}
-	if len(pw) < 10 || len(pw) > maxPasswordBytes {
-		writeErr(w, 400, "Das Passwort muss 10 bis 72 Zeichen haben")
-		return
-	}
-	hash, _ := bcrypt.GenerateFromPassword([]byte(pw), 11)
 	u := &store.DirUser{Username: name, Display: strings.TrimSpace(req.Display), Email: strings.TrimSpace(req.Email),
 		Groups: withoutDNs(cleanList(req.Groups)), Expires: req.Expires, Note: strings.TrimSpace(req.Note), CreatedBy: userFrom(r).Username}
 	if err := s.e.Store.CreateLocalAccount(u, string(hash)); err != nil {
@@ -142,6 +164,12 @@ func (s *Server) handleAccountPassword(w http.ResponseWriter, r *http.Request) {
 	if len(pw) < 10 || len(pw) > maxPasswordBytes {
 		writeErr(w, 400, "Das Passwort muss 10 bis 72 Zeichen haben")
 		return
+	}
+	if !generated {
+		if err := s.e.checkNewPassword(r.Context(), pw, name); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
 	}
 	hash, _ := bcrypt.GenerateFromPassword([]byte(pw), 11)
 	if err := s.e.Store.SetAccountPassword(name, string(hash), req.MustChange); err != nil {

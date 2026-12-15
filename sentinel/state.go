@@ -34,6 +34,8 @@ type runtimeState struct {
 	sources    map[string]bool                // password sources available
 	sessPub    ed25519.PublicKey              // verifies site-login sessions
 	neverBan   *ipSet[struct{}]               // no local rate-limit bans
+	devices    map[netip.Prefix]*devEntry     // approved device networks
+	devUntil   int64                          // device list valid until (unix)
 }
 
 type wildHost struct {
@@ -92,6 +94,7 @@ func compileState(s *protocol.State, prev *runtimeState) *runtimeState {
 	for _, n := range s.NeverBan {
 		rs.neverBan.add(n, struct{}{})
 	}
+	compileDevices(rs, s.Devices)
 	rs.tokens = map[string]*protocol.AuthToken{}
 	for i := range s.AuthTokens {
 		t := &s.AuthTokens[i]
@@ -283,9 +286,8 @@ func compilePolicy(p *protocol.Policy, rs, prev *runtimeState) (*cpolicy, error)
 
 func (rs *runtimeState) policyFor(host, explicit string) *cpolicy {
 	if explicit != "" {
-		if p := rs.policies[explicit]; p != nil {
-			return p
-		}
+		// no fallback: a missing explicit policy is refused by the handler
+		return rs.policies[explicit]
 	}
 	host = strings.ToLower(host)
 	if id, ok := rs.hostExact[host]; ok {

@@ -18,11 +18,14 @@ const ICONS = {
   waf: 'M12 3v4M12 17v4M3 12h4M17 12h4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z',
   uptime: 'M3 12h4l2-6 4 12 2-6h6M3 4v16h18',
   certs: 'M7 3h10v7l-5 3-5-3zM9 13l-2 8 5-3 5 3-2-8',
+  tls: 'M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4M12 15v2',
   flow: 'M3 6h4v4H3zM17 3h4v4h-4zM17 10h4v4h-4zM17 17h4v4h-4zM7 8h4l2-3h4M11 8l2 4h4M11 8l2 11h4',
   instances: 'M3 4h18v6H3zM3 14h18v6H3zM7 7h.01M7 17h.01M11 7h6M11 17h6',
   pki: 'M14 4a6 6 0 1 1-5.6 8.2L3 17.6V21h3.4v-2.2h2.2v-2.2h2.2l1.2-1.2A6 6 0 0 1 14 4zM16 8h.01',
   access: 'M10 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM3 21a7 7 0 0 1 10.5-6M15 16h6v5h-6zM16.5 16v-2a1.5 1.5 0 0 1 3 0v2',
   feeds: 'M5 5a14 14 0 0 1 14 14M5 11a8 8 0 0 1 8 8M6 18h.01',
+  threats: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zM12 11a1 1 0 1 0 0 2 1 1 0 0 0 0-2z',
+  blocklists: 'M4 4h16v16H4zM4 9h16M9 9v11M13 13h4M13 16h4',
   settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z',
 };
 
@@ -52,7 +55,7 @@ function logo(size = 26) {
 const NAV = [
   [null, [['/', 'dashboard', 'Übersicht'], ['/live', 'live', 'Live-Traffic'], ['/analytics', 'analytics', 'Analysen'], ['/failures', 'failures', 'Fehleranalyse'], ['/sites', 'sites', 'Sites'], ['/flow', 'flow', 'Request-Fluss'], ['/uptime', 'uptime', 'Verfügbarkeit'], ['/certs', 'certs', 'Zertifikate'], ['/pki', 'pki', 'Interne CA']]],
   ['Konfiguration', [['/instances', 'instances', 'Caddy-Instanzen'], ['/editor', 'editor', 'Caddyfile-Editor'], ['/policies', 'policies', 'Policies'], ['/rulesets', 'rulesets', 'Regelsätze']]],
-  ['Schutz', [['/security', 'security', 'Sicherheit'], ['/access', 'access', 'Site-Login & Konten'], ['/feeds', 'feeds', 'Threat-Feeds'], ['/waf', 'waf', 'WAF-Tester']]],
+  ['Schutz', [['/security', 'security', 'Sicherheit'], ['/threats', 'threats', 'Angreifer'], ['/access', 'access', 'Site-Login & Konten'], ['/feeds', 'feeds', 'Threat-Feeds'], ['/blocklists', 'blocklists', 'Firewall-Listen'], ['/tls', 'tls', 'TLS & Verschlüsselung'], ['/waf', 'waf', 'WAF-Tester']]],
   [null, [['/settings', 'settings', 'Einstellungen']]],
 ];
 
@@ -71,7 +74,10 @@ const ROUTES = [
   [/^\/uptime$/, 'uptime', 'Verfügbarkeit'],
   [/^\/certs$/, 'certs', 'Zertifikate'],
   [/^\/feeds$/, 'feeds', 'Threat-Feeds'],
+  [/^\/threats$/, 'threats', 'Angreifer'],
+  [/^\/blocklists$/, 'blocklists', 'Firewall-Listen'],
   [/^\/pki$/, 'pki', 'Interne CA'],
+  [/^\/tls$/, 'tls', 'TLS & Verschlüsselung'],
   [/^\/flow$/, 'flow', 'Request-Fluss'],
   [/^\/instances$/, 'instances', 'Caddy-Instanzen'],
   [/^\/access$/, 'access', 'Site-Login & Konten'],

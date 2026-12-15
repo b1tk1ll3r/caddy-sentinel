@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -41,6 +42,12 @@ func NewServer(e *Engine, static fs.FS) *Server {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
+		rc := http.NewResponseController(w)
+		if rc.SetReadDeadline(time.Now().Add(bodyReadTimeout)) == nil {
+			r.Body = &deadlineBody{ReadCloser: r.Body, clear: func() { _ = rc.SetReadDeadline(time.Time{}) }}
+		}
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("X-Frame-Options", "DENY")
@@ -77,6 +84,13 @@ func (s *Server) routes() {
 	m.HandleFunc("DELETE /api/access/tokens/{id}", s.admin(s.handleSiteTokenDelete))
 	m.HandleFunc("POST /api/access/oauth/test", s.admin(s.handleOAuthTest))
 	s.idpRoutes(m)
+	s.deviceRoutes(m)
+	s.threatRoutes(m)
+	s.blocklistRoutes(m)
+	s.lookupRoutes(m)
+	s.campaignRoutes(m)
+	s.threatOverviewRoutes(m)
+	s.passwordRoutes(m)
 
 	// OAuth2 / OIDC (browser redirects, no session needed)
 	m.HandleFunc("GET /oauth/panel", s.handleOAuthPanel)
@@ -136,6 +150,11 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/pki", s.auth(s.handlePKI))
 	m.HandleFunc("GET /api/pki/{ca}/issued", s.auth(s.handlePKIIssued))
 	m.HandleFunc("GET /api/pki/{ca}/issued/{serial}", s.auth(s.handlePKICert))
+	m.HandleFunc("GET /api/pki/{ca}/revocation", s.auth(s.handlePKIRevocation))
+	m.HandleFunc("POST /api/pki/{ca}/revoke", s.auth(s.handlePKIRevoke))
+	m.HandleFunc("POST /api/pki/{ca}/unrevoke", s.auth(s.handlePKIUnrevoke))
+	m.HandleFunc("GET /api/pki/{ca}/crl/{ski}", s.auth(s.handlePKICRL))
+	m.HandleFunc("POST /api/pki/site", s.auth(s.handlePKISite))
 	m.HandleFunc("GET /api/backup", s.admin(s.handleBackup))
 	m.HandleFunc("POST /api/backup", s.admin(s.handleBackupEncrypted))
 	m.HandleFunc("POST /api/backup/restore", s.admin(s.handleBackupRestore))
@@ -173,6 +192,9 @@ func (s *Server) routes() {
 	m.HandleFunc("DELETE /api/views/{id}", s.auth(s.handleViewDelete))
 	m.HandleFunc("GET /api/sites/dnscheck", s.auth(s.handleDNSCheck))
 	m.HandleFunc("POST /api/sites/wizard", s.auth(s.handleSiteWizard))
+	m.HandleFunc("GET /api/tls", s.auth(s.handleTLSOverview))
+	m.HandleFunc("GET /api/tls/clients", s.auth(s.handleTLSClients))
+	m.HandleFunc("POST /api/tls/site", s.auth(s.handleTLSSite))
 	// policies & rules
 	m.HandleFunc("GET /api/policies", s.auth(s.handlePolicies))
 	m.HandleFunc("POST /api/policies", s.auth(s.handlePolicySave))
@@ -242,15 +264,53 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+// readJSON reads a request body of at most maxJSONBody bytes holding
+// exactly one JSON value (audit M-15): more data, a second value or a body
+// over the limit are refused, not silently ignored.
 func readJSON(r *http.Request, v any) error {
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxJSONBody+1))
-	if err := dec.Decode(v); err != nil {
-		if r.ContentLength > maxJSONBody {
+	if r.ContentLength > maxJSONBody {
+		return errBodyTooLarge
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBody+1))
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
 			return errBodyTooLarge
 		}
 		return err
 	}
+	if len(body) > maxJSONBody {
+		return errBodyTooLarge
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errTrailingJSON
+	}
 	return nil
+}
+
+var errTrailingJSON = errors.New("Anfrage enthält nach dem JSON-Wert weitere Daten")
+
+// bodyReadTimeout bounds how long a client may take to send a request body
+// (audit M-16; the server has no global ReadTimeout because of long polls
+// and live streams). The deadline is lifted once the body is read.
+const bodyReadTimeout = 2 * time.Minute
+
+type deadlineBody struct {
+	io.ReadCloser
+	once  sync.Once
+	clear func()
+}
+
+func (b *deadlineBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.once.Do(b.clear)
+	}
+	return n, err
 }
 
 const maxJSONBody = 16 << 20
@@ -404,9 +464,11 @@ func (s *Server) authorized(w http.ResponseWriter, r *http.Request, u *store.Use
 // feeds, monitors, bans), support (read everything, lift and set bans),
 // viewer (read only). Mutating endpoints protected by s.auth need the
 // capability listed here; endpoints missing here need the admin role.
+// "firewall": mark addresses for the external firewall lists and act on
+// whole campaigns (mass bans) – not for the support role (audit H-10).
 var roleCaps = map[string][]string{
-	"admin":   {"config", "policy", "bans", "admin"},
-	"editor":  {"config", "policy", "bans"},
+	"admin":   {"config", "policy", "bans", "firewall", "admin"},
+	"editor":  {"config", "policy", "bans", "firewall"},
 	"support": {"bans"},
 	"viewer":  {},
 }
@@ -461,7 +523,7 @@ func capRoles(cap string) string {
 	switch cap {
 	case "bans":
 		return "die Rolle Support, Bearbeiter oder Administrator"
-	case "config", "policy":
+	case "config", "policy", "firewall":
 		return "die Rolle Bearbeiter oder Administrator"
 	}
 	return "die Rolle Administrator"
@@ -751,6 +813,10 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "Benutzername ≥ 3 Zeichen, Passwort 10 bis 72 Zeichen")
 		return
 	}
+	if err := s.e.checkNewPassword(r.Context(), req.Password, req.Username); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	hash, _ := bcrypt.GenerateFromPassword([]byte(req.Password), 12)
 	uid, err := s.e.Store.CreateUser(req.Username, string(hash), "admin")
 	if err != nil {
@@ -839,6 +905,10 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.New) < 10 || len(req.New) > maxPasswordBytes {
 		writeErr(w, 400, "neues Passwort: 10 bis 72 Zeichen")
+		return
+	}
+	if err := s.e.checkNewPassword(r.Context(), req.New, u.Username); err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 	hash, _ := bcrypt.GenerateFromPassword([]byte(req.New), 12)

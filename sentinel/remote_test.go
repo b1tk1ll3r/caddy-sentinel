@@ -48,3 +48,19 @@ func TestRemoteAdminSocketAndReadRedaction(t *testing.T) {
 		t.Errorf("admin address %q", rc2.admin)
 	}
 }
+
+// The panel may read the revocation status through the agent; revoking
+// needs a panel that may manage the configuration.
+func TestAdminAllowedPKI(t *testing.T) {
+	get := protocol.AdminCall{Method: http.MethodGet, Path: "/sentinel/pki/local"}
+	post := protocol.AdminCall{Method: http.MethodPost, Path: "/sentinel/pki/local/revoke"}
+	if adminAllowed(get, false) != nil || adminAllowed(get, true) != nil {
+		t.Fatal("status not readable")
+	}
+	if adminAllowed(post, false) == nil || adminAllowed(post, true) != nil {
+		t.Fatal("revoke must need full access")
+	}
+	if adminAllowed(protocol.AdminCall{Method: http.MethodPost, Path: "/sentinel/../load"}, true) == nil {
+		t.Fatal("path traversal")
+	}
+}

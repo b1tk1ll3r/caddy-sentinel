@@ -112,12 +112,12 @@ export async function render(root, _params, scope) {
     trafficSeries[1].values = c.series.map(x => x.s3);
     trafficSeries[2].values = c.series.map(x => x.s4);
     trafficSeries[3].values = c.series.map(x => x.s5);
-    traffic.update({ t });
+    traffic.update({ t, gaps: ov.gaps || [] });
     latSeries[0].values = c.series.map(x => x.avg);
     latSeries[1].values = c.series.map(x => x.p95);
     latency.update({ t });
     blockedSeries[0].values = c.series.map(x => x.blocked);
-    blocked.update({ t });
+    blocked.update({ t, gaps: ov.gaps || [] });
 
     // blocking actions first; logins, redirects and detections are not
     // "protection" in the strict sense and are shown muted

@@ -86,6 +86,9 @@ type DirUser struct {
 	RecoveryLeft int      `json:"recovery_left"`
 	// Passkeys is filled in by the API (number of registered passkeys).
 	Passkeys int `json:"passkeys"`
+	// Passwordless: a local account without password (signs in by e-mail
+	// link); filled in by the API.
+	Passwordless bool `json:"passwordless,omitempty"`
 }
 
 const dirCols = `username,display,email,dn,groups,totp_secret,totp_enabled,totp_last,created,last_login,last_ip,last_host,logins,disabled,revoked,source,pw_hash,expires,note,created_by,must_change,pw_changed,recovery,subject,group_dns`
@@ -203,6 +206,7 @@ func (s *Store) DirSubject(name string) (string, error) {
 // DirRevoke ends all site sessions of a user.
 func (s *Store) DirRevoke(name string) error {
 	_, err := s.Exec(`UPDATE dir_users SET revoked=? WHERE username=?`, time.Now().Unix(), strings.ToLower(name))
+	s.RevokeMagicLinks(name) // open sign-in links end with the sessions
 	return err
 }
 
@@ -210,6 +214,7 @@ func (s *Store) DirRevoke(name string) error {
 // deletion invalid (sessions live at most 90 days).
 func (s *Store) DirDelete(name string) error {
 	name = strings.ToLower(name)
+	s.RevokeMagicLinks(name)
 	now := time.Now().Unix()
 	if _, err := s.Exec(`INSERT INTO dir_tombstones(username,revoked) VALUES(?,?) ON CONFLICT(username) DO UPDATE SET revoked=excluded.revoked`, name, now); err != nil {
 		return err

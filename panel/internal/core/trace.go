@@ -308,6 +308,30 @@ func (e *Engine) Trace(ctx context.Context, in TraceRequest) (*TraceResult, erro
 		step("ip", "IP-Regeln", "pass", "")
 	}
 
+	// device approval
+	deviceLogin := false
+	if dm := p.Devices.Mode; dm != "" && !allow && !pathExemptCore(append([]string{"/.well-known/acme-challenge/"}, p.Auth.ExemptPaths...), urlPath) {
+		name, ok := e.deviceApproved(in.IP, p.Devices.Groups)
+		modeTxt := map[string]string{protocol.DeviceModeOnly: "nur Gerät", protocol.DeviceModeAnd: "Gerät und Anmeldung", protocol.DeviceModeOr: "Gerät oder Anmeldung"}[dm]
+		switch {
+		case ok:
+			deviceLogin = (dm == protocol.DeviceModeOnly || dm == protocol.DeviceModeOr) &&
+				(pr == nil || (pr.Auth != "on" && len(pr.AuthGroups) == 0 && len(pr.AuthUsers) == 0 && pr.TOTP != "on"))
+			d := "freigegebenes Gerät: " + name + " (" + modeTxt + ")"
+			if deviceLogin {
+				d += " – ersetzt die Anmeldung"
+			}
+			step("devices", "Geräte-Freigabe", "pass", d)
+		case dm == protocol.DeviceModeOr && protocol.EffectiveAuth(p.Auth, pr).Enabled:
+			step("devices", "Geräte-Freigabe", "info", "kein freigegebenes Gerät – die Anmeldung entscheidet")
+		case p.Test.IP:
+			step("devices", "Geräte-Freigabe", "warn", "Testmodus: Adresse keines freigegebenen Geräts – würde blockiert")
+		default:
+			step("devices", "Geräte-Freigabe", "block", "Adresse keines freigegebenen Geräts ("+modeTxt+")")
+			return stop(403, "block", "Gerät nicht freigegeben"), nil
+		}
+	}
+
 	needCh := false
 	if allow {
 		step("geo", "Geo & Threat-Feeds", "skip", "durch Regel übersprungen")
@@ -485,10 +509,12 @@ func (e *Engine) Trace(ctx context.Context, in TraceRequest) (*TraceResult, erro
 	case in.Token != "" && eff.Enabled && !apiOK && strings.HasPrefix(in.Token, protocol.TokenPrefix):
 		step("auth", "Anmeldung", "block", "Zugriffstoken unbekannt, gesperrt oder abgelaufen")
 		return stop(401, "block", "Token ungültig"), nil
-	case !eff.Enabled || apiOK:
+	case !eff.Enabled || apiOK || deviceLogin:
 		why := "keine Anmeldung nötig"
 		if apiOK {
 			why = "API-Schlüssel ersetzt den Login"
+		} else if deviceLogin && eff.Enabled {
+			why = "freigegebenes Gerät ersetzt den Login"
 		}
 		step("auth", "Anmeldung", "skip", why)
 	case pathExemptCore(append([]string{"/.well-known/acme-challenge/"}, p.Auth.ExemptPaths...), urlPath):

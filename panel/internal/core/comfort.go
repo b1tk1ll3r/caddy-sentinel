@@ -401,7 +401,9 @@ type wizardReq struct {
 	WWW      bool     `json:"www"`      // also serve www. and redirect it
 	Internal bool     `json:"internal"` // tls internal
 	Compress bool     `json:"compress"`
-	Apply    bool     `json:"apply"`
+	// PQOnly: TLS 1.3 with the post-quantum hybrid key exchange only
+	PQOnly bool `json:"pq_only"`
+	Apply  bool `json:"apply"`
 }
 
 var domainRe = regexp.MustCompile(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(:[0-9]{1,5})?$`)
@@ -427,7 +429,12 @@ func (req *wizardReq) build() (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# angelegt mit dem Site-Assistenten (%s)\n", time.Now().Format("02.01.2006"))
 	fmt.Fprintf(&b, "%s {\n", strings.Join(ds, ", "))
-	if req.Internal {
+	switch {
+	case req.PQOnly && req.Internal:
+		b.WriteString("\ttls internal {\n\t\tprotocols tls1.3\n\t\tcurves x25519mlkem768\n\t}\n")
+	case req.PQOnly:
+		b.WriteString("\ttls {\n\t\tprotocols tls1.3\n\t\tcurves x25519mlkem768\n\t}\n")
+	case req.Internal:
 		b.WriteString("\ttls internal\n")
 	}
 	b.WriteString("\tsentinel\n")

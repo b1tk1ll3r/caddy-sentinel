@@ -1,6 +1,7 @@
 import { el, mount, get, post, put, del, qs, panel, tabs, field, toggle, select, linesInput, toast, errToast, confirmDialog, empty, fmtInt, fmtAgo, fmtDateTime, ipLink, roleLabel, modal, copy, untilInput, fmtUnix, fmtUntil, debounce } from '../ui.js';
 import { setActions } from '../app.js';
 import { idpTab } from './idp.js';
+import { devicesTab } from './devices.js';
 
 const RESULT = {
   ok: ['ok', 'angemeldet'],
@@ -11,6 +12,8 @@ const RESULT = {
   error: ['bad', 'Dienstfehler'],
   change: ['info', 'Kontoänderung'],
   reset: ['', 'Reset angefordert'],
+  magic: ['', 'Anmeldelink angefordert'],
+  device: ['info', 'Gerät freigegeben'],
 };
 const resultBadge = (r) => { const [k, l] = RESULT[r] || ['', r]; return el('span.badge.' + k, null, l); };
 
@@ -35,12 +38,15 @@ export async function render(root, _p, scope, q) {
   let userQuery = q.get('q') || '';
   const me = (window.__status || {}).user || {};
   const isAdmin = me.role === 'admin';
+  // accounts without password need the sign-in by e-mail
+  let magicOn = false;
+  if (isAdmin) get('/settings', scope.signal).then(d => { magicOn = !!d.settings?.self_service?.magic_link; }).catch(() => {});
   const body = el('div.stack');
   const draw = () => {
     history.replaceState(null, '', '#/access' + (tab === 'overview' ? '' : '?tab=' + tab));
     setActions();
-    mount(root, tabs([['overview', 'Übersicht'], ['users', 'Konten'], ['tokens', 'Zugriffstokens'], ['log', 'Anmeldeprotokoll'], ['selfservice', 'Self-Service'], ['oauth', 'OAuth / OIDC'], ['directory', 'Verzeichnis (AD)'], ['idp', 'OIDC-Server']], tab, (t) => { tab = t; draw(); }), body);
-    ({ overview, users, tokens, log, selfservice, oauth, directory, idp: () => idpTab(body, scope, isAdmin) })[tab]().catch(errToast);
+    mount(root, tabs([['overview', 'Übersicht'], ['users', 'Konten'], ['tokens', 'Zugriffstokens'], ['log', 'Anmeldeprotokoll'], ['selfservice', 'Self-Service'], ['oauth', 'OAuth / OIDC'], ['directory', 'Verzeichnis (AD)'], ['idp', 'OIDC-Server'], ['devices', 'Geräte']], tab, (t) => { tab = t; draw(); }), body);
+    ({ overview, users, tokens, log, selfservice, oauth, directory, idp: () => idpTab(body, scope, isAdmin), devices: () => devicesTab(body, scope, isAdmin) })[tab]().catch(errToast);
   };
   const goto = (t) => (e) => { e?.preventDefault?.(); tab = t; draw(); };
 
@@ -126,7 +132,10 @@ export async function render(root, _p, scope, q) {
 
   function accountDialog(u, onDone) {
     const isNew = !u;
-    const a = u ? { ...u, groups: [...(u.groups || [])] } : { username: '', display: '', email: '', groups: [], expires: 0, note: '', password: '', must_change: true };
+    const pwBox = el('div.fields', { style: { gridColumn: '1 / -1' } },
+      field('Passwort', el('input', { type: 'password', autocomplete: 'new-password', placeholder: 'leer = sicheres Passwort erzeugen', oninput: (e) => { a.password = e.target.value; } }), 'mindestens 10 Zeichen'),
+      el('div.field', null, el('span', null, 'Erste Anmeldung'), toggle(true, (v) => { a.must_change = v; }, 'eigenes Passwort festlegen lassen'), el('small', null, 'Empfohlen: dann kennt nur die Person selbst ihr Passwort.')));
+    const a = u ? { ...u, groups: [...(u.groups || [])] } : { username: '', display: '', email: '', groups: [], expires: 0, note: '', password: '', must_change: true, passwordless: false };
     const local = isNew || a.source === 'local';
     modal(isNew ? 'Zugangskonto anlegen' : 'Konto bearbeiten: ' + a.username, el('div.stack', null,
       isNew ? el('p.muted', { style: { margin: 0 } }, 'Lokale Konten für Personen ohne Domänenkonto – z. B. externe Dienstleister, Partner oder Notfallzugänge. Sie melden sich auf der Anmeldeseite mit Benutzername und Passwort an; der zweite Faktor funktioniert wie bei AD-Konten.') : null,
@@ -136,8 +145,8 @@ export async function render(root, _p, scope, q) {
         field('E-Mail', el('input', { type: 'email', value: a.email || '', oninput: (e) => { a.email = e.target.value; } })),
         local ? el('div.field.wide', null, el('span', null, 'Gruppen'), linesInput(a.groups, (v) => { a.groups = v; }, { rows: 2, placeholder: 'partner\nwiki-leser' }), el('small', null, 'Frei wählbare Namen – in den Policies unter „Erlaubte Gruppen“ verwendbar, genau wie AD-Gruppen.'))
           : el('div.field.wide', null, el('span', null, 'Gruppen'), el('div', null, (a.groups || []).map(g => el('span.chip', { style: { margin: '1px' } }, g)), el('small', null, ' (kommen aus ' + (a.source === 'ldap' ? 'dem Verzeichnis' : 'dem OAuth-Anbieter') + ')'))),
-        isNew ? field('Passwort', el('input', { type: 'password', autocomplete: 'new-password', placeholder: 'leer = sicheres Passwort erzeugen', oninput: (e) => { a.password = e.target.value; } }), 'mindestens 10 Zeichen') : null,
-        isNew ? el('div.field', null, el('span', null, 'Erste Anmeldung'), toggle(a.must_change, (v) => { a.must_change = v; }, 'eigenes Passwort festlegen lassen'), el('small', null, 'Empfohlen: dann kennt nur die Person selbst ihr Passwort.')) : null,
+        isNew && magicOn ? el('div.field', null, el('span', null, 'Anmeldung'), toggle(a.passwordless, (v) => { a.passwordless = v; pwBox.style.display = v ? 'none' : ''; }, 'ohne Passwort – nur per E-Mail-Link'), el('small', null, 'Braucht eine E-Mail-Adresse. Kein Passwort, das jemand erraten oder abgreifen kann.')) : null,
+        isNew ? pwBox : null,
         el('label.field', null, el('span', null, 'Zugang endet'), untilInput(a.expires || 0, (v) => { a.expires = v; }), el('small', null, 'Danach kann sich das Konto nicht mehr anmelden, laufende Sitzungen enden.')),
         el('div.field.wide', null, el('span', null, 'Notiz'), el('input', { value: a.note || '', placeholder: 'z. B. Agentur X, Vertrag bis Ende Q4, Ansprechpartner …', oninput: (e) => { a.note = e.target.value; } })))), {
       wide: true,
@@ -186,7 +195,8 @@ export async function render(root, _p, scope, q) {
           el('td', null, u.totp_enabled ? el('span.badge.ok', null, 'App') : null, u.passkeys ? el('span.badge.ok', { style: { marginLeft: '4px' }, title: 'Passkeys (WebAuthn)' }, u.passkeys === 1 ? 'Passkey' : `${u.passkeys} Passkeys`) : null,
             !u.totp_enabled && !u.passkeys ? el('span.badge', null, 'nicht eingerichtet') : null,
             u.totp_enabled || u.passkeys ? el('div', null, el('small' + (u.recovery_left ? '.muted' : '.warn-text'), { title: 'Wiederherstellungscodes erzeugt die Person auf ihrer Kontoseite' }, u.recovery_left ? `${u.recovery_left} Ersatzcodes` : 'keine Ersatzcodes')) : null,
-            u.must_change ? el('div', null, el('span.badge.warn', { title: 'Muss bei der nächsten Anmeldung ein eigenes Passwort festlegen' }, 'Passwort ändern')) : null),
+            u.must_change ? el('div', null, el('span.badge.warn', { title: 'Muss bei der nächsten Anmeldung ein eigenes Passwort festlegen' }, 'Passwort ändern')) : null,
+            u.passwordless ? el('div', null, el('span.badge.info', { title: 'Konto ohne Passwort – Anmeldung per E-Mail-Link oder -Code' }, 'nur E-Mail-Link')) : null),
           el('td.nowrap', null, u.last_login ? [fmtAgo(u.last_login * 1000), el('div', null, el('small.muted', null, `${u.last_host} · ${u.last_ip}`))] : '–'),
           el('td.num', null, fmtInt(u.logins)),
           isAdmin ? el('td.nowrap', null,
@@ -234,6 +244,7 @@ export async function render(root, _p, scope, q) {
     const data = await get('/settings', scope.signal);
     const s = data.settings;
     s.self_service ??= { password_reset: false, reset_minutes: 30 };
+    s.self_service.magic_minutes ||= 15;
     const ss = s.self_service;
     const smtpOK = !!(s.smtp?.host && s.smtp?.from);
     let dirty = false;
@@ -262,7 +273,15 @@ export async function render(root, _p, scope, q) {
           el('div.fields', null,
             el('div.field', null, el('span', null, 'Zurücksetzen per E-Mail'), toggle(ss.password_reset, (v) => { ss.password_reset = v; markDirty(); }, ss.password_reset ? 'aktiv' : 'aus')),
             field('Link gültig (Minuten)', el('input', { type: 'number', min: 5, max: 1440, value: ss.reset_minutes || 30, oninput: (e) => { ss.reset_minutes = +e.target.value; markDirty(); } }))),
-          el('small.muted', null, 'Die Antwort verrät nie, ob es ein Konto gibt. Pro Konto und IP höchstens drei Anfragen in 15 Minuten.')))),
+          el('small.muted', null, 'Die Antwort verrät nie, ob es ein Konto gibt. Pro Konto und IP höchstens drei Anfragen in 15 Minuten.'))),
+        panel('Ohne Passwort per E-Mail anmelden (Zugangskonten)', el('div.stack', null,
+          el('p.muted', { style: { margin: 0 } }, 'Zeigt auf der Anmeldeseite „Ohne Passwort per E-Mail anmelden“ – auch an der Anmelde-Adresse des OIDC-Servers. Zugangskonten mit E-Mail-Adresse bekommen einen Link und einen achtstelligen Code (für die E-Mail auf dem Handy, Anmeldung am PC). Beides gilt einmal und nur kurz. Ein geöffneter Link meldet erst nach einem Klick auf „Jetzt anmelden“ an – Virenscanner, die Links in E-Mails aufrufen, verbrauchen ihn nicht.'),
+          el('p.muted', { style: { margin: 0 } }, 'Die E-Mail ersetzt das Passwort, nicht den zweiten Faktor: Hat das Konto eine Authenticator-App oder einen Passkey, oder verlangt die Policy 2FA, wird der Code danach trotzdem abgefragt. Je Policy lässt sich die Option im Reiter „Anmeldung“ abschalten. Neue Zugangskonten können ganz ohne Passwort angelegt werden.'),
+          !smtpOK ? el('div.callout.warn', null, 'Dafür muss der E-Mail-Versand eingerichtet sein: ', el('a', { href: '#/settings?tab=alerts' }, 'Einstellungen › Benachrichtigungen › SMTP'), '.') : null,
+          el('div.fields', null,
+            el('div.field', null, el('span', null, 'Anmeldung per E-Mail'), toggle(ss.magic_link, (v) => { ss.magic_link = v; markDirty(); }, ss.magic_link ? 'aktiv' : 'aus')),
+            field('Link und Code gültig (Minuten)', el('input', { type: 'number', min: 5, max: 60, value: ss.magic_minutes || 15, oninput: (e) => { ss.magic_minutes = +e.target.value; markDirty(); } }))),
+          el('small.muted', null, 'Die Antwort verrät nie, ob es ein Konto gibt. Pro Eingabe und IP höchstens drei Anfragen in 15 Minuten, pro Konto drei E-Mails in 15 Minuten; fünf falsche Codes machen die Anmeldung ungültig. Ausschalten beendet keine Sitzungen, offene Links gelten danach aber nicht mehr.')))),
       el('div.stack', null,
         panel('Was die Administration noch tun muss', el('ul', { style: { margin: 0, paddingLeft: '18px', lineHeight: 1.6 } },
           el('li', null, 'Gerät verloren und keine Wiederherstellungscodes: unter „Konten“ die 2FA zurücksetzen.'),

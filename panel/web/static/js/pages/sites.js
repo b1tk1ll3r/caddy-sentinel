@@ -73,7 +73,9 @@ export async function render(root, _p, scope) {
             s.upstreams?.length ? el('small.mono', null, '→ ' + s.upstreams.join(', ')) : null,
             s.roots?.length ? el('small.mono', null, s.roots.join(', ')) : null),
           el('td', null, s.sentinel
-            ? (s.policy_source === 'directive'
+            ? (s.policy_source === 'missing'
+              ? el('span', null, el('span.badge.bad', null, 'Policy fehlt'), ' ', el('code', null, s.policy), el('small', null, ' – Caddy antwortet 503, bis die Policy existiert'))
+              : s.policy_source === 'directive'
               ? el('span', null, el('span.badge.ok', null, 'aktiv'), ' ', el('a', { href: '#/policies/' + s.policy }, s.policy_name || s.policy), el('small', null, ' (fest in der Direktive)'))
               : el('div.row', { style: { gap: '6px' } }, el('span.badge.ok', null, 'aktiv'),
                 hostKey ? select(policies.map(p => [p.id, p.name + (p.id === pols.default ? ' (Standard)' : '')]), s.policy, (v) => assign(hostKey, v), { 'aria-label': 'Policy für ' + host })

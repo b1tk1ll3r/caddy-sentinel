@@ -120,7 +120,7 @@ func (e *Engine) verifySession(tok string) (*protocol.SiteSession, bool) {
 }
 
 // loginSteps end in a new session.
-var loginSteps = map[string]bool{"password": true, "totp": true, "enroll": true, "pwchange": true, "code": true, "passkey": true, "passkey_enroll": true}
+var loginSteps = map[string]bool{"password": true, "totp": true, "enroll": true, "pwchange": true, "code": true, "passkey": true, "passkey_enroll": true, "magic": true, "magic_code": true}
 
 // accountSteps act on the signed-in account.
 func accountStep(step string) bool {

@@ -316,3 +316,8 @@ func Describe(err error) string {
 func (a *Admin) Get(ctx context.Context, path string) ([]byte, error) {
 	return a.do(ctx, http.MethodGet, path, "", nil)
 }
+
+// PostJSON sends a JSON body to an admin endpoint (e.g. /sentinel/pki/local/revoke).
+func (a *Admin) PostJSON(ctx context.Context, path string, body []byte) ([]byte, error) {
+	return a.do(ctx, http.MethodPost, path, "application/json", body)
+}

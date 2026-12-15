@@ -15,7 +15,7 @@ export async function openSiteWizard({ onDone } = {}) {
   const pl = await get('/policies');
   const pols = pl.policies;
   const def = pols.find(p => p.id === pl.default) || null;
-  const st = { kind: 'proxy', domains: '', upstream: '', root: '/srv/www/', php: 'unix//run/php/php-fpm.sock', target: 'https://', policy: '', www: false, internal: false, compress: true, monitor: true };
+  const st = { kind: 'proxy', domains: '', upstream: '', root: '/srv/www/', php: 'unix//run/php/php-fpm.sock', target: 'https://', policy: '', www: false, internal: false, compress: true, monitor: true, pq_only: false };
   let step = 1, preview = null, dns = null;
   const body = el('div.stack');
   const m = modal('Neue Site', body, { wide: true });
@@ -55,6 +55,8 @@ export async function openSiteWizard({ onDone } = {}) {
         el('div.stack', { style: { gap: '6px' } },
           st.kind !== 'redirect' ? toggle(st.www, (v) => { st.www = v; }, 'www-Variante anlegen und auf die Domain umleiten') : null,
           tlsToggle,
+          el('div', null, toggle(st.pq_only, (v) => { st.pq_only = v; }, 'Nur quantensichere Verbindungen (TLS 1.3 mit ML-KEM)'),
+            el('small.muted', { style: { display: 'block', marginLeft: '42px' } }, 'Ältere Browser, Skripte und Geräte ohne ML-KEM erreichen die Site dann nicht mehr. Ohne den Schalter bietet Caddy ML-KEM trotzdem an (Standard).')),
           st.kind !== 'redirect' ? toggle(st.compress, (v) => { st.compress = v; }, 'Komprimieren (zstd, gzip)') : null,
           st.kind !== 'redirect' && can('policy') ? toggle(st.monitor, (v) => { st.monitor = v; }, 'Verfügbarkeit überwachen (Monitor anlegen)') : null),
         footer(el('button.btn', { onclick: () => { step = 1; draw(); } }, 'Zurück'), el('button.btn.primary', { onclick: next }, 'Weiter: prüfen')));

@@ -7,7 +7,7 @@ import { setActions } from '../app.js';
 // path rules) → Caddy routes → endpoints. Plus a simulator that highlights
 // the path a concrete request takes.
 
-const STAGE_ICON = { bans: '⛨', rules: '⑂', maintenance: '⚒', ip: '⌂', geo: '◍', filters: '⚑', bots: '🤖', rate: '⏱', challenge: '⧗', auth: '🔑', waf: '⛊', headers: '≡', policy: '⏻' };
+const STAGE_ICON = { bans: '⛨', rules: '⑂', maintenance: '⚒', ip: '⌂', devices: '⌨', geo: '◍', filters: '⚑', bots: '🤖', rate: '⏱', challenge: '⧗', auth: '🔑', waf: '⛊', headers: '≡', policy: '⏻' };
 const RESULT_ICON = { pass: '✓', skip: '–', block: '✕', challenge: '⧗', login: '🔑', redirect: '↪', info: 'i', warn: '!' };
 const MATRIX = [
   ['tls', 'TLS'], ['rules', 'Regeln'], ['maintenance', 'Wartung'], ['ip', 'IP'], ['geo', 'Geo/Feeds'], ['filters', 'Filter'], ['bots', 'Bots'],

@@ -306,7 +306,14 @@ func adminAllowed(a protocol.AdminCall, full bool) error {
 		return errors.New("ungültiger Pfad")
 	}
 	switch {
-	case a.Method == http.MethodGet && (strings.HasPrefix(p, "/config/") || p == "/config" || p == "/reverse_proxy/upstreams" || p == "/metrics" || strings.HasPrefix(p, "/pki/")):
+	case a.Method == http.MethodGet && (strings.HasPrefix(p, "/config/") || p == "/config" || p == "/reverse_proxy/upstreams" || p == "/metrics" || strings.HasPrefix(p, "/pki/") || strings.HasPrefix(p, "/sentinel/pki/")):
+		return nil
+	case a.Method == http.MethodPost && strings.HasPrefix(p, "/sentinel/pki/"):
+		// revoking certificates changes what clients trust – only for
+		// panels that may manage the configuration anyway
+		if !full {
+			return errNeedFull
+		}
 		return nil
 	case a.Method == http.MethodPost && p == "/adapt":
 		// adapting resolves {$ENV} variables and imports of any readable

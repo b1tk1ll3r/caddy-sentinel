@@ -25,6 +25,7 @@ type IDS struct {
 
 	neverBan []netip.Prefix
 	banning  map[string]bool
+	dirty    map[string]bool // tracks changed since the last threat flush
 
 	cmu        sync.Mutex
 	challenges map[string]int64 // ip -> until
@@ -46,6 +47,21 @@ type ipTrack struct {
 	burstWin  int64
 	burstCnt  int
 	burstHit  int64
+	// threat history (see threats.go)
+	CC       string
+	ASN      int
+	ASOrg    string
+	paths    map[string]bool  // probed paths (failed or blocked requests)
+	attacks  map[string]int64 // web rule type -> count
+	recorded bool             // in the threat history
+	peakBan  float64          // score at a ban (the ban resets Score)
+	// flushPeak: highest score since the last flush – a peak that decays
+	// between two flushes is not lost (audit M-10)
+	flushPeak float64
+	bans      int // bans since the last flush
+	flushReq  int64
+	flushCnt  map[string]int64
+	flushAtk  map[string]int64
 	// recent remembers which passive signals (404, 401/403 from the backend,
 	// WAF detections, rate limit rejections) were already counted for a
 	// path, so a page that polls the same URL is not scored over and over.
@@ -107,7 +123,7 @@ type IPScore struct {
 }
 
 func newIDS(e *Engine) *IDS {
-	ids := &IDS{e: e, ip: map[string]*ipTrack{}, banning: map[string]bool{}, challenges: map[string]int64{}}
+	ids := &IDS{e: e, ip: map[string]*ipTrack{}, banning: map[string]bool{}, dirty: map[string]bool{}, challenges: map[string]int64{}}
 	ids.reconfigure()
 	return ids
 }
@@ -152,7 +168,7 @@ func (d *IDS) isNeverBan(ip string) bool {
 			return true
 		}
 	}
-	return false
+	return builtinNeverBlock(a)
 }
 
 func decay(score float64, since time.Duration, halfLife float64) float64 {
@@ -293,6 +309,22 @@ func (d *IDS) Observe(reqs []protocol.Request) {
 		if r.UA != "" {
 			t.LastUA = r.UA
 		}
+		if r.Country != "" {
+			t.CC = r.Country
+		}
+		if r.ASN != 0 {
+			t.ASN, t.ASOrg = r.ASN, r.ASOrg
+		}
+		failed := r.Status >= 400 || (r.Action != "" && r.Action != protocol.ActionAuthOK && r.Action != protocol.ActionRedirect)
+		if failed && r.Path != "" {
+			if t.paths == nil {
+				t.paths = map[string]bool{}
+			}
+			if np := normPath(r.Path); len(t.paths) < 20 || t.paths[np] {
+				t.paths[np] = true
+			}
+		}
+		d.dirty[r.IP] = true
 
 		add := func(sig string, mult float64) {
 			w := weights[sig] * mult
@@ -305,6 +337,35 @@ func (d *IDS) Observe(reqs []protocol.Request) {
 				t.Insts[r.Inst] = true
 			}
 			t.Counts[sig]++
+		}
+
+		// named web attack (Krawl rules, matched by the panel on ingest)
+		if r.Attack != "" {
+			if t.attacks == nil {
+				t.attacks = map[string]int64{}
+			}
+			if len(t.attacks) < 32 || t.attacks[r.Attack] > 0 {
+				t.attacks[r.Attack]++
+			}
+			if rule := webRule(r.Attack); rule != nil && !rule.Benign {
+				switch rule.Cat {
+				case "exploit", "attack":
+					// a real application may serve the path: only failed or
+					// blocked attempts count
+					if failed && !t.seen("wx|"+r.Path, unix, passiveDedupSeconds) {
+						add("web_exploit", 1)
+					}
+				case "probe":
+					if failed && !t.seen("wp|"+r.Path, unix, passiveDedupSeconds) {
+						add("web_probe", 1)
+					}
+				case "scanner":
+					if now.Sub(t.scannerAt) > 10*time.Minute {
+						add("scanner_ua", 1)
+						t.scannerAt = now
+					}
+				}
+			}
 		}
 
 		switch r.Action {
@@ -423,7 +484,9 @@ func (d *IDS) Observe(reqs []protocol.Request) {
 			}
 		}
 
-		if cfg.ChallengeThreshold > 0 && t.Score >= cfg.ChallengeThreshold && t.Score < threshold && !d.isNeverBan(r.IP) {
+		t.flushPeak = max(t.flushPeak, t.Score)
+		// challenges are enforcement too: not in the IDS test mode (audit H-09)
+		if cfg.ChallengeThreshold > 0 && !cfg.DryRun && t.Score >= cfg.ChallengeThreshold && t.Score < threshold && !d.isNeverBan(r.IP) {
 			secs := cfg.ChallengeSeconds
 			if secs <= 0 {
 				secs = 3600
@@ -535,6 +598,10 @@ func SignalLabel(s string) string {
 		return "Falscher Suchmaschinen-Bot"
 	case "bot":
 		return "Crawler gesperrt/gebremst"
+	case "web_exploit":
+		return "Exploit-Versuch"
+	case "web_probe":
+		return "Suche nach sensiblen Dateien"
 	}
 	return s
 }
@@ -586,6 +653,7 @@ func (d *IDS) execute(dec banDecision, cfg IDSConfig) {
 		d.e.log.Warn("ban failed", "ip", dec.ip, "err", err)
 		return
 	}
+	d.noteBan(dec.ip, dec.score)
 	d.Reset(dec.ip)
 }
 

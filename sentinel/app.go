@@ -32,6 +32,9 @@ import (
 
 	"github.com/b1tk1ll3r/caddy-sentinel/sentinel/geoip"
 	"github.com/b1tk1ll3r/caddy-sentinel/sentinel/protocol"
+
+	// revocation information for the internal CA (issuer, CRL, OCSP)
+	_ "github.com/b1tk1ll3r/caddy-sentinel/sentinel/pkirev"
 )
 
 // Version is set at build time (-ldflags "-X ...sentinel.Version=v1.2.3").
@@ -63,7 +66,15 @@ type App struct {
 	// Default: <caddy data dir>/sentinel-state.json
 	CacheFile string `json:"cache_file,omitempty"`
 	// FailClosed: if no state is known at all, block everything (503).
+	// Default since v1.5.1 (audit H-01); kept for old configurations.
 	FailClosed bool `json:"fail_closed,omitempty"`
+	// FailOpen: without any state (no cache, panel not reached yet) let
+	// requests through unprotected – the behaviour before v1.5.1.
+	FailOpen bool `json:"fail_open,omitempty"`
+	// MaxStateAge: if the panel has not been reached for this long, the
+	// state counts as stale and protected sites answer 503 (audit H-02;
+	// 0 = no limit). Sites can set their own limit (sentinel { max_state_age }).
+	MaxStateAge caddy.Duration `json:"max_state_age,omitempty"`
 	// GeoIPCountry/GeoIPASN override the database paths set in the panel.
 	GeoIPCountry string `json:"geoip_country,omitempty"`
 	GeoIPASN     string `json:"geoip_asn,omitempty"`
@@ -136,7 +147,7 @@ func (a *App) Provision(ctx caddy.Context) error {
 	rc.storage = ctx.Storage()
 	key := a.Panel + "|" + a.Token
 	val, _, err := cores.LoadOrNew(key, func() (caddy.Destructor, error) {
-		return newCore(a.Panel, a.Token, a.CacheFile, a.FailClosed, protocol.GeoIP{CountryDB: a.GeoIPCountry, ASNDB: a.GeoIPASN}, ctx.Logger().Named("core")), nil
+		return newCore(a.Panel, a.Token, a.CacheFile, !a.FailOpen, protocol.GeoIP{CountryDB: a.GeoIPCountry, ASNDB: a.GeoIPASN}, ctx.Logger().Named("core")), nil
 	})
 	if err != nil {
 		return err
@@ -144,6 +155,9 @@ func (a *App) Provision(ctx caddy.Context) error {
 	a.core = val.(*core)
 	a.core.key = key
 	a.core.remote.Store(rc)
+	// options can change with a reload while the core lives on
+	a.core.failClosed.Store(!a.FailOpen)
+	a.core.maxStateAge.Store(int64(a.MaxStateAge))
 	if tokenFile != "" {
 		a.core.tokenFile.Store(&tokenFile)
 	}
@@ -171,10 +185,15 @@ type core struct {
 	tokenMu    sync.Mutex
 	tokenRead  time.Time
 	cacheFile  string
-	failClosed bool
-	log        *zap.Logger
-	client     *http.Client
-	started    time.Time
+	failClosed atomic.Bool
+	// lastSync: unix seconds of the last answer of the panel (state or
+	// "unchanged"); for a cached state the time the cache was written.
+	lastSync    atomic.Int64
+	lastTouch   atomic.Int64
+	maxStateAge atomic.Int64 // nanoseconds, from the global option
+	log         *zap.Logger
+	client      *http.Client
+	started     time.Time
 
 	state  atomic.Pointer[runtimeState]
 	remote atomic.Pointer[remoteCfg]
@@ -183,11 +202,15 @@ type core struct {
 
 	localBans sync.Map // ip string -> until unix seconds (rate_ban before panel confirms)
 
+	devOverlay sync.Map // device network (prefix string) -> devOverlay
+	devLimit   devLimiter
+
 	queue   chan protocol.Request
 	dropped atomic.Int64
 
-	cmu      sync.Mutex
-	counters map[counterKey]*protocol.Counter
+	cmu       sync.Mutex
+	counters  map[counterKey]*protocol.Counter
+	tlsCounts map[tlsKey]int64
 
 	sites sync.Map // site label -> struct{}
 
@@ -212,7 +235,6 @@ func newCore(panel, token, cacheFile string, failClosed bool, geo protocol.GeoIP
 		panel:       panel,
 		token:       token,
 		cacheFile:   cacheFile,
-		failClosed:  failClosed,
 		log:         log,
 		client:      &http.Client{Timeout: 40 * time.Second},
 		started:     time.Now(),
@@ -220,10 +242,12 @@ func newCore(panel, token, cacheFile string, failClosed bool, geo protocol.GeoIP
 		bots:        newBotVerifier(),
 		queue:       make(chan protocol.Request, 20000),
 		counters:    map[counterKey]*protocol.Counter{},
+		tlsCounts:   map[tlsKey]int64{},
 		cancel:      cancel,
 		done:        make(chan struct{}),
 		geoOverride: geo,
 	}
+	c.failClosed.Store(failClosed)
 	c.loadCache()
 	go c.syncLoop(ctx)
 	go c.shipLoop(ctx)
@@ -255,9 +279,34 @@ func (c *core) loadCache() {
 		return
 	}
 	c.state.Store(rs)
+	if fi, err := os.Stat(c.cacheFile); err == nil {
+		c.lastSync.Store(fi.ModTime().Unix())
+	}
 	c.loadCachedFeeds(&s)
 	c.updateGeo(s.GeoIP)
 	c.log.Info("sentinel: loaded cached state", zap.Int64("version", s.Version))
+}
+
+// synced records an answer of the panel. The cache file's time follows
+// (at most every five minutes), so after a restart the age of a cached
+// state is known.
+func (c *core) synced() {
+	now := time.Now().Unix()
+	c.lastSync.Store(now)
+	if now-c.lastTouch.Load() >= 300 {
+		c.lastTouch.Store(now)
+		t := time.Unix(now, 0)
+		_ = os.Chtimes(c.cacheFile, t, t)
+	}
+}
+
+// stateAge is how long the panel has not been heard from (0 if never).
+func (c *core) stateAge(now time.Time) time.Duration {
+	last := c.lastSync.Load()
+	if last == 0 {
+		return 0
+	}
+	return now.Sub(time.Unix(last, 0))
 }
 
 func (c *core) saveCache(raw []byte) {
@@ -323,6 +372,7 @@ func (c *core) fetchState(ctx context.Context, cur int64) (bool, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotModified {
+		c.synced()
 		return false, nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -350,6 +400,7 @@ func (c *core) fetchState(ctx context.Context, cur int64) (bool, error) {
 	c.state.Store(rs)
 	c.liftLocalBans(prev, rs)
 	c.saveCache(raw)
+	c.synced()
 	c.log.Info("sentinel: applied state", zap.Int64("version", s.Version),
 		zap.Int("policies", len(s.Policies)), zap.Int("bans", len(s.Bans)),
 		zap.Int("waf_instances", len(rs.wafs)), zap.Duration("compile", time.Since(start)))
@@ -381,6 +432,14 @@ func (c *core) report(r protocol.Request, securityRelevant bool) {
 	}
 	bi := sort.SearchFloat64s(protocol.LatencyBuckets, r.Dur)
 	ct.Buckets[bi]++
+	tk := tlsKey{r.Host, r.TLS}
+	if c.tlsCounts == nil {
+		c.tlsCounts = map[tlsKey]int64{}
+	}
+	if _, ok := c.tlsCounts[tk]; !ok && len(c.tlsCounts) >= maxCounterKeys {
+		tk.host = "(weitere)"
+	}
+	c.tlsCounts[tk]++
 	c.cmu.Unlock()
 
 	if !securityRelevant {
@@ -436,6 +495,7 @@ func (c *core) shipLoop(ctx context.Context) {
 				inflight = &protocol.Ingest{
 					Requests: append([]protocol.Request(nil), pending[:n]...),
 					Counters: c.takeCounters(),
+					TLS:      c.takeTLSCounts(),
 					Dropped:  c.dropped.Swap(0),
 					Batch:    newBatchID(),
 				}
@@ -453,6 +513,7 @@ func (c *core) shipLoop(ctx context.Context) {
 				c.log.Warn("sentinel: telemetry batch rejected by the panel, dropped", zap.Int("requests", len(inflight.Requests)), zap.Error(err))
 				c.dropped.Add(int64(len(inflight.Requests)) + inflight.Dropped)
 				c.mergeCounters(inflight.Counters)
+				c.mergeTLSCounts(inflight.TLS)
 				inflight = nil
 			default:
 				c.log.Debug("sentinel: telemetry push failed", zap.Error(err))
@@ -478,6 +539,28 @@ func (c *core) takeCounters() []protocol.Counter {
 	}
 	c.counters = map[counterKey]*protocol.Counter{}
 	return counters
+}
+
+// tlsKey: host and TLS label of the exact TLS counters.
+type tlsKey struct{ host, tls string }
+
+func (c *core) takeTLSCounts() []protocol.TLSCount {
+	c.cmu.Lock()
+	defer c.cmu.Unlock()
+	out := make([]protocol.TLSCount, 0, len(c.tlsCounts))
+	for k, n := range c.tlsCounts {
+		out = append(out, protocol.TLSCount{Host: k.host, TLS: k.tls, Count: n})
+	}
+	c.tlsCounts = map[tlsKey]int64{}
+	return out
+}
+
+func (c *core) mergeTLSCounts(ts []protocol.TLSCount) {
+	c.cmu.Lock()
+	defer c.cmu.Unlock()
+	for _, t := range ts {
+		c.tlsCounts[tlsKey{t.Host, t.TLS}] += t.Count
+	}
 }
 
 func newBatchID() string {
@@ -600,6 +683,7 @@ func (c *core) gcLoop(ctx context.Context) {
 		case now := <-t.C:
 			c.rl.gc(now)
 			ts := now.Unix()
+			c.gcDevices(ts)
 			c.localBans.Range(func(k, v any) bool {
 				if v.(int64) < ts {
 					c.localBans.Delete(k)

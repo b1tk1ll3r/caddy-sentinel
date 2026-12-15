@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/b1tk1ll3r/caddy-sentinel/panel/internal/core"
+	"github.com/b1tk1ll3r/caddy-sentinel/panel/internal/store"
 	"github.com/b1tk1ll3r/caddy-sentinel/panel/web"
 )
 
@@ -42,10 +43,20 @@ func main() {
 	flag.StringVar(&cfg.StagingDir, "staging", env("SENTINEL_STAGING", ""), "directory for staged configurations, readable by Caddy (default <data>/staging)")
 	flag.StringVar(&cfg.TokenFile, "token-file", env("SENTINEL_TOKEN_FILE", ""), "agent token file of the local Caddy, readable by Caddy (default <data>/agent.token)")
 	flag.BoolVar(&debug, "debug", os.Getenv("SENTINEL_DEBUG") != "", "debug logging")
+	logFormat := flag.String("log-format", env("SENTINEL_LOG_FORMAT", "text"), "log format: text or json (one JSON object per line, for Loki, Graylog, Elasticsearch …)")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
+	backupDB := flag.String("backup-db", "", "write a consistent copy of the whole database to this file and exit (works while the panel runs)")
 	flag.Parse()
 	if showVersion {
 		fmt.Println("caddy-sentinel panel", core.Version)
+		return
+	}
+	if *backupDB != "" {
+		if err := store.BackupDB(cfg.DataDir, *backupDB); err != nil {
+			fmt.Fprintln(os.Stderr, "backup-db:", err)
+			os.Exit(1)
+		}
+		fmt.Println("Datenbank gesichert:", *backupDB)
 		return
 	}
 
@@ -53,7 +64,25 @@ func main() {
 	if debug {
 		level = slog.LevelDebug
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	var handler slog.Handler
+	switch *logFormat {
+	case "json":
+		handler = slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level, ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.MessageKey {
+				a.Key = "event"
+			}
+			return a
+		}})
+	case "text", "":
+		handler = slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})
+	default:
+		fmt.Fprintln(os.Stderr, "-log-format: text or json")
+		os.Exit(2)
+	}
+	log := slog.New(handler)
+	if *logFormat == "json" {
+		log = log.With("app", "caddy-sentinel")
+	}
 
 	checkSeparation(log, cfg)
 

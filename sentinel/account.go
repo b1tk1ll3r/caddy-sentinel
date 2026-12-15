@@ -216,6 +216,95 @@ func (h *Handler) serveReset(w http.ResponseWriter, r *http.Request, info *reqIn
 	return h.authPage(w, r, info, http.StatusOK, protocol.ActionAuthFail, v)
 }
 
+// serveMagic handles the sign-in by e-mail: request a link, enter the code
+// from the mail, or confirm an opened link. A link is only redeemed by a
+// click on the confirmation page (POST): mail scanners that fetch links do
+// not use it up.
+func (h *Handler) serveMagic(w http.ResponseWriter, r *http.Request, info *reqInfo, st *runtimeState, pol *cpolicy, addr netip.Addr, ruleID string, base authView) error {
+	v := base
+	if !base.Magic || st.secret == nil {
+		v.Step, v.Error = "password", "Die Anmeldung per E-Mail ist für diese Seite nicht eingerichtet."
+		return h.authPage(w, r, info, http.StatusNotFound, "", v)
+	}
+	if r.Method == http.MethodPost && !sameOrigin(r) {
+		v.Step, v.Error = "magic_request", "Ungültige Herkunft der Anfrage."
+		return h.authPage(w, r, info, http.StatusForbidden, protocol.ActionAuthFail, v)
+	}
+	req := protocol.AuthRequest{Policy: pol.p.ID, Host: info.rec.Host, IP: addr.String(), UA: info.rec.UA, Origin: originOf(r), RD: base.RD, Rule: ruleID}
+	unreachable := func() error {
+		v.Step, v.Error = "magic_request", "Der Anmeldedienst ist gerade nicht erreichbar. Bitte später erneut versuchen."
+		return h.authPage(w, r, info, http.StatusServiceUnavailable, protocol.ActionAuth, v)
+	}
+	// continue a login: the target comes from the stored request
+	login := func(res *protocol.AuthResponse) error {
+		b := base
+		if rd := safeReturn(res.RD); rd != "" && !strings.HasPrefix(rd, authPrefix) {
+			b.RD = rd
+		}
+		return h.authResult(w, r, info, st, pol, addr, req, res, nil, b)
+	}
+	tok := r.FormValue("t")
+	switch {
+	case tok == "" && r.Method != http.MethodPost:
+		v.Step = "magic_request"
+		return h.authPage(w, r, info, http.StatusOK, "", v)
+	case tok == "" && r.PostFormValue("step") == "code":
+		req.Step, req.Ticket = "magic_code", r.PostFormValue("ticket")
+		req.Code = strings.ReplaceAll(strings.TrimSpace(r.PostFormValue("code")), " ", "")
+		res, err := h.core.authCall(r.Context(), req)
+		if err != nil {
+			return unreachable()
+		}
+		if res.Status == "denied" {
+			info.rec.Why = res.Message
+			v.Step, v.Error = "magic_request", res.Message
+			if res.Ticket != "" {
+				v.Step, v.Ticket = "magic_sent", res.Ticket
+			}
+			return h.authPage(w, r, info, http.StatusUnauthorized, protocol.ActionAuthFail, v)
+		}
+		return login(res)
+	case tok == "":
+		req.Step, req.Username = "magic_request", strings.TrimSpace(r.PostFormValue("username"))
+		res, err := h.core.authCall(r.Context(), req)
+		if err != nil {
+			return unreachable()
+		}
+		info.rec.Detail = req.Username
+		if res.Status != "ok" {
+			v.Step, v.Username, v.Error = "magic_request", req.Username, res.Message
+			return h.authPage(w, r, info, http.StatusOK, "", v)
+		}
+		v.Step, v.Info, v.Ticket = "magic_sent", res.Message, res.Ticket
+		return h.authPage(w, r, info, http.StatusOK, "", v)
+	case r.Method != http.MethodPost:
+		req.Step, req.Ticket = "magic_check", tok
+		res, err := h.core.authCall(r.Context(), req)
+		if err != nil {
+			return unreachable()
+		}
+		if res.Status != "ok" {
+			v.Step, v.Error = "magic_request", res.Message
+			return h.authPage(w, r, info, http.StatusOK, protocol.ActionAuthFail, v)
+		}
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		v.Step, v.Token, v.User, v.Info = "magic_confirm", tok, userLabel(res), res.Message
+		return h.authPage(w, r, info, http.StatusOK, "", v)
+	default:
+		req.Step, req.Ticket = "magic", tok
+		res, err := h.core.authCall(r.Context(), req)
+		if err != nil {
+			return unreachable()
+		}
+		if res.Status == "denied" {
+			info.rec.Why = res.Message
+			v.Step, v.Error = "magic_request", res.Message
+			return h.authPage(w, r, info, http.StatusUnauthorized, protocol.ActionAuthFail, v)
+		}
+		return login(res)
+	}
+}
+
 // sessionCookieValue returns the cookie that carried sess.
 func sessionCookieValue(r *http.Request, sess *authSession) string {
 	name := authCookie

@@ -93,7 +93,7 @@ func TestAuditLongPasswordRefused(t *testing.T) {
 	if c, b := p.do(admin, "POST", "/api/users", `{"username":"lang","password":"`+long+`","role":"viewer"}`); c != 400 {
 		t.Fatalf("80-byte password: %d %s", c, b)
 	}
-	if err := validNewPassword(&store.DirUser{Username: "x"}, long); err == nil {
+	if err := validNewPasswordBasic(&store.DirUser{Username: "x"}, long); err == nil {
 		t.Fatal("self-service accepted an 80-byte password")
 	}
 }

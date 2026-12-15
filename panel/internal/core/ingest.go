@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -110,6 +111,45 @@ func (r *agentRegistry) list() []AgentInfo {
 }
 
 func (e *Engine) Agents() []AgentInfo { return e.agents.list() }
+
+// noteInfra remembers the addresses of a Caddy instance for the firewall
+// lists' protection (written at most hourly per address).
+func (e *Engine) noteInfra(inst, remote string, addrs []string, now int64) {
+	var fresh []string
+	for i, x := range append([]string{remote}, addrs...) {
+		if i > 64 {
+			break
+		}
+		a, err := netip.ParseAddr(x)
+		if err != nil {
+			if p, err2 := netip.ParsePrefix(x); err2 == nil {
+				a = p.Addr()
+			} else {
+				continue
+			}
+		}
+		a = a.Unmap()
+		if a.IsLoopback() || a.IsUnspecified() {
+			continue
+		}
+		k := a.String()
+		if v, ok := e.infraSeen.Load(k); ok && now-v.(int64) < 3600 {
+			continue
+		}
+		fresh = append(fresh, k)
+	}
+	if len(fresh) == 0 {
+		return
+	}
+	if err := e.Store.NoteInfraAddrs(inst, fresh, now); err != nil {
+		e.log.Warn("instance addresses", "err", err)
+		return
+	}
+	for _, k := range fresh {
+		e.infraSeen.Store(k, now)
+	}
+	e.bumpExport()
+}
 
 func (r *agentRegistry) removeInst(inst string) {
 	r.mu.Lock()
@@ -315,6 +355,7 @@ func (t *eventThrottle) allow(key string, every time.Duration) (bool, int) {
 // Ingest handles a telemetry batch from an agent.
 func (e *Engine) Ingest(b *protocol.Ingest, remote, inst string) error {
 	now := time.Now()
+	e.noteInfra(inst, remote, b.Agent.Addrs, now.Unix())
 	if e.agents.update(b.Agent, remote, inst) {
 		// at most one event per agent and 10 minutes (an error list that
 		// changes with every batch must not flood the notifications)
@@ -334,7 +375,18 @@ func (e *Engine) Ingest(b *protocol.Ingest, remote, inst string) error {
 		// agents of older versions report query strings unredacted
 		b.Requests[i].Query = protocol.RedactQuery(b.Requests[i].Path, b.Requests[i].Query)
 	}
-	if err := e.Store.IngestBatch(b.Batch, now.Unix()/60, b.Counters, b.Requests); err != nil {
+	e.matchWebRules(b.Requests)
+	e.markAgentMinute(inst, now.Unix()/60)
+	if len(b.TLS) > 5000 {
+		b.TLS = b.TLS[:5000]
+	}
+	for i := range b.TLS {
+		b.TLS[i].Host = truncateStr(b.TLS[i].Host, 255)
+		b.TLS[i].TLS = cleanTLSLabel(b.TLS[i].TLS)
+		b.TLS[i].Count = max(b.TLS[i].Count, 0)
+		b.TLS[i].Inst = inst
+	}
+	if err := e.Store.IngestBatch(b.Batch, now.Unix()/60, b.Counters, b.Requests, b.TLS...); err != nil {
 		if errors.Is(err, store.ErrDuplicateBatch) {
 			return nil // retry of a batch that was stored: acknowledge, count nothing twice
 		}
@@ -358,6 +410,17 @@ func (e *Engine) Ingest(b *protocol.Ingest, remote, inst string) error {
 // time stamp lies within the retention window (records from the future
 // would escape pruning), the fields have sane lengths and unknown actions
 // are folded into "other" (each distinct value is a metrics series).
+// cleanTLSLabel keeps a TLS label ("1.3/X25519MLKEM768") short and plain.
+func cleanTLSLabel(s string) string {
+	s = truncateStr(s, 48)
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '/' || c == '_' || c == '-' || c == '?') {
+			return "?"
+		}
+	}
+	return s
+}
+
 func sanitizeRequest(r *protocol.Request, minT, maxT, now int64) {
 	if r.T < minT || r.T > maxT {
 		r.T = now
@@ -370,6 +433,7 @@ func sanitizeRequest(r *protocol.Request, minT, maxT, now int64) {
 	r.UA = truncateStr(r.UA, 512)
 	r.Referer = truncateStr(r.Referer, 1024)
 	r.Proto = truncateStr(r.Proto, 16)
+	r.TLS = cleanTLSLabel(r.TLS)
 	r.Policy = truncateStr(r.Policy, 64)
 	r.Country = truncateStr(r.Country, 8)
 	r.ASOrg = truncateStr(r.ASOrg, 128)
@@ -671,4 +735,23 @@ func (e *Engine) PromTotals() (map[totalKey]int64, map[string]int64) {
 		b[k] = v
 	}
 	return t, b
+}
+
+// agentMinutes remembers the last minute marked per instance, so a batch
+// does not write once per second.
+var agentMinutes sync.Map // inst -> int64
+
+func (e *Engine) markAgentMinute(inst string, minute int64) {
+	if v, ok := agentMinutes.Load(inst); ok && v.(int64) == minute {
+		return
+	}
+	agentMinutes.Store(inst, minute)
+	e.Store.MarkAgentMinute(instOrLocal(inst), minute)
+}
+
+func instOrLocal(inst string) string {
+	if inst == "" {
+		return LocalInstance
+	}
+	return inst
 }

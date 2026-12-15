@@ -6,7 +6,7 @@ import { bus } from '../app.js';
 
 const SIGNAL_LABEL = {
   waf_block: 'WAF-Blocks', waf_detect: 'WAF-Treffer', honeypot: 'Honeypot', not_found: '404-Scans', auth_fail: 'Auth-Fehler', bad_request: 'Fehlerhafte Requests',
-  scanner_ua: 'Scanner-Tool', rate_limit: 'Ratelimit', user_agent: 'Gesperrter UA', method: 'Unerlaubte Methode', ip_deny: 'IP-Sperrliste', burst: 'Request-Burst', body_limit: 'Body zu groß', geo_block: 'Geo-Sperre', feed_block: 'Threat-Feed', challenge: 'Bot-Challenge', path_block: 'Pfad-Sperre', bot_fake: 'Falscher Suchmaschinen-Bot', bot: 'Crawler',
+  scanner_ua: 'Scanner-Tool', rate_limit: 'Ratelimit', user_agent: 'Gesperrter UA', method: 'Unerlaubte Methode', ip_deny: 'IP-Sperrliste', burst: 'Request-Burst', body_limit: 'Body zu groß', geo_block: 'Geo-Sperre', feed_block: 'Threat-Feed', challenge: 'Bot-Challenge', path_block: 'Pfad-Sperre', bot_fake: 'Falscher Suchmaschinen-Bot', bot: 'Crawler', web_exploit: 'Exploit-Versuch', web_probe: 'Suche nach sensiblen Dateien',
 };
 
 export async function render(root, _p, scope, q) {
@@ -89,7 +89,7 @@ async function events(body, scope) {
   };
   mount(body, panel(null, el('div.stack', null,
     el('div.row', null,
-      select([['', 'Alle Arten'], ['waf', 'WAF'], ['honeypot', 'Honeypot'], ['ban,unban', 'Sperren'], ['alert', 'Alarme'], ['ratelimit', 'Ratelimit'], ['useragent', 'User-Agent'], ['config', 'Konfiguration'], ['agent', 'Agent']], type, (v) => { type = v; load(); }),
+      select([['', 'Alle Arten'], ['waf', 'WAF'], ['honeypot', 'Honeypot'], ['ban,unban', 'Sperren'], ['alert', 'Alarme'], ['ratelimit', 'Ratelimit'], ['useragent', 'User-Agent'], ['config', 'Konfiguration'], ['agent', 'Agent'], ['device', 'Geräte']], type, (v) => { type = v; load(); }),
       seg([[0, 'Alle'], [2, 'ab Mittel'], [3, 'ab Hoch']], 0, (v) => { minSev = v; load(); }),
       el('input', { type: 'search', placeholder: 'Suche in Ereignissen …', oninput: debounce((e) => { search = e.target.value; load(); }, 300) })),
     box)));

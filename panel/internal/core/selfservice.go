@@ -34,6 +34,12 @@ type SelfServiceConfig struct {
 	PasswordReset bool `json:"password_reset"`
 	// ResetMinutes: validity of the reset link (default 30).
 	ResetMinutes int `json:"reset_minutes"`
+	// MagicLink: access accounts with an e-mail address can sign in by an
+	// e-mail link or code instead of the password (needs SMTP; per policy
+	// switchable off).
+	MagicLink bool `json:"magic_link"`
+	// MagicMinutes: validity of link and code (default 15, 5–60).
+	MagicMinutes int `json:"magic_minutes"`
 }
 
 const recoveryCount = 10
@@ -112,7 +118,14 @@ func (e *Engine) recoveryUsed(req protocol.AuthRequest, name string) {
 const maxPasswordBytes = 72
 
 // validNewPassword checks a password the account holder chose.
-func validNewPassword(u *store.DirUser, pw string) error {
+func (e *Engine) validNewPassword(u *store.DirUser, pw string) error {
+	if err := validNewPasswordBasic(u, pw); err != nil {
+		return err
+	}
+	return e.checkNewPassword(context.Background(), pw, u.Username)
+}
+
+func validNewPasswordBasic(u *store.DirUser, pw string) error {
 	switch {
 	case len(pw) < 10:
 		return errors.New("Das neue Passwort muss mindestens 10 Zeichen haben.")
@@ -232,8 +245,14 @@ func (e *Engine) reauth(req protocol.AuthRequest, u *store.DirUser) error {
 		if via == "Wiederherstellungscode" {
 			e.recoveryUsed(req, u.Username)
 		}
+	case u.Source == store.SourceLocal && u.PWHash == "":
+		// account without password (e-mail sign-in): a recent sign-in is
+		// the proof, as with provider accounts
+		if time.Now().Unix()-req.Issued > 10*60 {
+			return errors.New("Zur Sicherheit bitte zuerst abmelden und neu per E-Mail anmelden – danach ist diese Änderung 10 Minuten lang möglich.")
+		}
 	case u.Source == store.SourceLocal:
-		if u.PWHash == "" || bcrypt.CompareHashAndPassword([]byte(u.PWHash), []byte(req.Password)) != nil {
+		if bcrypt.CompareHashAndPassword([]byte(u.PWHash), []byte(req.Password)) != nil {
 			return fail("Passwort falsch")
 		}
 	case u.Source == store.SourceLDAP:
@@ -263,7 +282,7 @@ func (e *Engine) reauth(req protocol.AuthRequest, u *store.DirUser) error {
 
 func (e *Engine) accountInfo(u *store.DirUser) *protocol.AccountInfo {
 	ai := &protocol.AccountInfo{Source: u.Source, SourceLabel: sourceLabel(e, u.Source), Email: u.Email, TOTP: u.TOTPEnabled,
-		RecoveryLeft: u.RecoveryLeft, CanPassword: u.Source == store.SourceLocal, PWChanged: u.PWChanged, Expires: u.Expires,
+		RecoveryLeft: u.RecoveryLeft, CanPassword: u.Source == store.SourceLocal && u.PWHash != "", PWChanged: u.PWChanged, Expires: u.Expires,
 		Passkeys: e.passkeyInfo(u.Username)}
 	if es, err := e.Store.AccessLog(store.AccessFilter{User: u.Username, Limit: 8}); err == nil {
 		for _, a := range es {
@@ -299,6 +318,9 @@ func (e *Engine) selfService(req protocol.AuthRequest) *protocol.AuthResponse {
 		if u.Source != store.SourceLocal {
 			return fail(errors.New("Das Passwort dieses Kontos wird nicht in Sentinel verwaltet – bitte über Windows bzw. den Anbieter ändern."))
 		}
+		if u.PWHash == "" {
+			return fail(errors.New("Dieses Konto meldet sich ohne Passwort an (per E-Mail-Link). Ein Passwort kann die Administration vergeben."))
+		}
 		dir := e.Settings().Directory
 		window := time.Duration(dir.LockoutMinutes) * time.Minute
 		if dirLock.locked(u.Username, req.IP, dir.LockoutAttempts, window) {
@@ -309,7 +331,7 @@ func (e *Engine) selfService(req protocol.AuthRequest) *protocol.AuthResponse {
 			e.access(req, u.Username, "fail", "Self-Service: bisheriges Passwort falsch")
 			return fail(errors.New("Das bisherige Passwort stimmt nicht."))
 		}
-		if err := validNewPassword(u, req.NewPassword); err != nil {
+		if err := e.validNewPassword(u, req.NewPassword); err != nil {
 			return fail(err)
 		}
 		hash, _ := bcrypt.GenerateFromPassword([]byte(req.NewPassword), 11)
@@ -460,7 +482,7 @@ func (e *Engine) pwChangeStep(req protocol.AuthRequest, a protocol.AuthPolicy) *
 		siteTickets.drop(req.Ticket)
 		return deny("Die Anmeldung ist abgelaufen – bitte erneut anmelden.")
 	}
-	if err := validNewPassword(du, req.NewPassword); err != nil {
+	if err := e.validNewPassword(du, req.NewPassword); err != nil {
 		res := deny(err.Error())
 		res.Status, res.Ticket, res.User = "pwchange", req.Ticket, &protocol.AuthUser{Name: du.Username, Display: du.Display}
 		return res
@@ -594,7 +616,7 @@ func (e *Engine) passwordReset(req protocol.AuthRequest, a protocol.AuthPolicy) 
 				e.recoveryUsed(req, u.Username)
 			}
 		}
-		if err := validNewPassword(u, req.NewPassword); err != nil {
+		if err := e.validNewPassword(u, req.NewPassword); err != nil {
 			return again(err.Error())
 		}
 		if ok, _ := e.Store.UsePWReset(resetTokenHash(req.Ticket)); !ok {

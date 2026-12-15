@@ -34,16 +34,22 @@ type ingestBody struct {
 	Agent    protocol.AgentStatus `json:"agent"`
 	Requests ingestRequests       `json:"requests"`
 	Counters ingestCounters       `json:"counters"`
+	TLS      ingestTLS            `json:"tls,omitempty"`
 	Dropped  int64                `json:"dropped"`
 	Batch    string               `json:"batch,omitempty"`
 }
 
 func (b *ingestBody) ingest() *protocol.Ingest {
-	return &protocol.Ingest{Agent: b.Agent, Requests: b.Requests, Counters: b.Counters, Dropped: b.Dropped, Batch: b.Batch}
+	return &protocol.Ingest{Agent: b.Agent, Requests: b.Requests, Counters: b.Counters, TLS: b.TLS, Dropped: b.Dropped, Batch: b.Batch}
 }
 
 type ingestRequests []protocol.Request
 type ingestCounters []protocol.Counter
+type ingestTLS []protocol.TLSCount
+
+func (l *ingestTLS) UnmarshalJSON(b []byte) error {
+	return decodeCapped(b, (*[]protocol.TLSCount)(l), 20000)
+}
 
 var errBatchTooLarge = errors.New("Stapel zu groß")
 
@@ -244,7 +250,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	span := rg.To - rg.From
 	prev.To, prev.From = rg.From, rg.From-span
 	pov, _ := s.e.Store.Overview(prev, span)
-	out := map[string]any{"current": ov, "from": rg.From, "to": rg.To}
+	out := map[string]any{"current": ov, "from": rg.From, "to": rg.To, "gaps": s.e.agentGaps(rg.From, rg.To, rg.Inst)}
 	if pov != nil {
 		pov.Series = nil
 		pov.Hosts = nil
@@ -408,6 +414,10 @@ func (s *Server) handleBanCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if err := validBanSeconds(req.Seconds); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	if req.Reason == "" {
 		req.Reason = "manuell"
 	}
@@ -422,46 +432,109 @@ func (s *Server) handleBanCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 // checkManualBan keeps manual bans from taking everything down: never the
-// own address or an entry of "never ban", networks larger than /16 (IPv4)
-// or /32 (IPv6) only for administrators, and nobody bans more than a /8
-// (IPv4) or /16 (IPv6).
+// own address, "never ban" and trusted networks, public DNS resolvers or
+// addresses of Caddy instances and the panel; networks larger than /16
+// (IPv4) or /32 (IPv6) only for administrators, and nobody bans more than
+// a /8 (IPv4) or /16 (IPv6). The same check applies to bans, campaign
+// actions and "always block" (audit H-10).
 func (e *Engine) checkManualBan(ipOrCIDR, role, client string) error {
+	return e.checkBanTarget(ipOrCIDR, role, client)
+}
+
+// banCheckError carries a short reason code for bulk results.
+type banCheckError struct {
+	code string
+	msg  string
+}
+
+func (b *banCheckError) Error() string { return b.msg }
+
+func banErr(code, format string, a ...any) error {
+	return &banCheckError{code: code, msg: fmt.Sprintf(format, a...)}
+}
+
+// banErrCode returns the reason code of a check error.
+func banErrCode(err error) string {
+	var be *banCheckError
+	if errors.As(err, &be) {
+		return be.code
+	}
+	return "error"
+}
+
+func (e *Engine) checkBanTarget(ipOrCIDR, role, client string) error {
 	var p netip.Prefix
 	if strings.Contains(ipOrCIDR, "/") {
 		pp, err := netip.ParsePrefix(ipOrCIDR)
 		if err != nil {
-			return fmt.Errorf("ungültige IP/CIDR")
+			return banErr("invalid", "ungültige IP/CIDR")
+		}
+		if pp.Addr().Is4In6() {
+			pp = netip.PrefixFrom(pp.Addr().Unmap(), max(pp.Bits()-96, 0))
 		}
 		p = pp.Masked()
 	} else {
 		a, err := netip.ParseAddr(ipOrCIDR)
 		if err != nil {
-			return fmt.Errorf("ungültige IP/CIDR")
+			return banErr("invalid", "ungültige IP/CIDR")
 		}
 		a = a.Unmap()
 		p = netip.PrefixFrom(a, a.BitLen())
 	}
 	if p.Addr().Is4() && p.Bits() < 8 || p.Addr().Is6() && p.Bits() < 16 {
-		return fmt.Errorf("So große Netze (%s) lassen sich nicht sperren – das träfe große Teile des Internets", p)
+		return banErr("too_large", "So große Netze (%s) lassen sich nicht sperren – das träfe große Teile des Internets", p)
 	}
 	if role != "admin" && (p.Addr().Is4() && p.Bits() < 16 || p.Addr().Is6() && p.Bits() < 32) {
-		return fmt.Errorf("Netze größer als /16 (IPv4) bzw. /32 (IPv6) darf nur ein Administrator sperren")
+		return banErr("too_large", "Netze größer als /16 (IPv4) bzw. /32 (IPv6) darf nur ein Administrator sperren")
 	}
 	if c, err := netip.ParseAddr(client); err == nil && p.Contains(c.Unmap()) {
-		return fmt.Errorf("Diese Sperre träfe deine eigene Adresse (%s)", c.Unmap())
+		return banErr("own", "Diese Sperre träfe deine eigene Adresse (%s)", c.Unmap())
 	}
-	for _, n := range e.Settings().IDS.NeverBan {
-		q, err := netip.ParsePrefix(n)
-		if err != nil {
-			a, aerr := netip.ParseAddr(n)
-			if aerr != nil {
-				continue
+	st := e.Settings()
+	lists := []struct {
+		label string
+		nets  []string
+	}{{"„Nie sperren“", st.IDS.NeverBan}, {"„Vertrauenswürdig“", st.Trusted}}
+	temp, err := e.Store.TempEntries("global")
+	if err != nil {
+		return banErr("error", "Schutzlisten nicht lesbar: %v", err)
+	}
+	var tn []string
+	for _, t := range temp {
+		tn = append(tn, t.Value)
+	}
+	lists = append(lists, struct {
+		label string
+		nets  []string
+	}{"befristeten Freigaben", tn})
+	for _, l := range lists {
+		for _, n := range l.nets {
+			if q, ok := parseNet(n); ok && p.Overlaps(q) {
+				return banErr("protected", "%s überschneidet sich mit %s (%s)", p, l.label, n)
 			}
-			q = netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen())
 		}
-		if p.Overlaps(q) {
-			return fmt.Errorf("%s überschneidet sich mit „Nie sperren“ (%s)", p, n)
+	}
+	for _, r := range BuiltinNeverBlock {
+		if a, err := netip.ParseAddr(r.Net); err == nil && p.Contains(a) {
+			return banErr("resolver", "%s enthält den öffentlichen DNS-Resolver %s (%s)", p, a, r.Name)
 		}
+	}
+	// Caddy instances and the panel itself
+	infra := newProtector()
+	if err := e.addInfra(infra); err != nil {
+		return banErr("error", "Instanz-Adressen nicht lesbar: %v", err)
+	}
+	infra.sortSingles()
+	if infra.protects(p) {
+		return banErr("protected", "%s enthält die Adresse einer Caddy-Instanz oder des Panels", p)
+	}
+	return nil
+}
+
+// validBanSeconds: 0 (permanent) up to 365 days.
+func validBanSeconds(secs int) error {
+	if secs < 0 || secs > 365*86400 {
+		return errors.New("Dauer: 0 (dauerhaft) bis 365 Tage")
 	}
 	return nil
 }
@@ -1145,6 +1218,9 @@ func (s *Server) handleSites(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case st.Policy != "":
 			v.Policy, v.PolicySource = st.Policy, "directive"
+			if s.e.Policy(st.Policy) == nil {
+				v.PolicySource = "missing" // the agent answers 503 (no fallback)
+			}
 		default:
 			v.Policy = s.e.PolicyForHost(host)
 			v.PolicySource = "default"

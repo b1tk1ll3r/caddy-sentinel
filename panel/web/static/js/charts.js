@@ -86,6 +86,14 @@ export function timeChart(opts) {
           document.createTextNode(timeLabel(t[i], span))));
       }
     }
+    // stretches without data from the agents (offline, not a quiet time)
+    const gaps = (opts.gaps || []).filter(([a, b]) => n > 1 && b >= t[0] && a <= t[n - 1]);
+    const gx = (tt) => padL + Math.max(0, Math.min(1, (tt - t[0]) / Math.max(1, t[n - 1] - t[0]))) * iw;
+    for (const [a, b] of gaps) {
+      const r = s('rect', { x: gx(a), y: padT, width: Math.max(2, gx(b) - gx(a)), height: ih, class: 'chart-gap' });
+      r.append(s('title', {}, document.createTextNode('Keine Daten: kein Caddy hat sich gemeldet')));
+      svg.append(r);
+    }
     // series
     const base = new Array(n).fill(0);
     const kind = opts.kind || 'area';
@@ -167,7 +175,8 @@ export function timeChart(opts) {
       tip.replaceChildren(
         el('div.tip-time', null, dtfmt.format(new Date(t[i] * 1000))),
         ...series.map(sr => el('div.tip-row', null, el('i', { style: { background: sr.color } }), el('span', null, sr.label), el('b', null, tipFmt(sr.values[i] || 0)))),
-        ...marks.filter(m => m.t >= t[i] && (i === n - 1 || m.t < t[i + 1])).map(m => el('div.tip-mark', null, '◆ ', m.label)));
+        ...marks.filter(m => m.t >= t[i] && (i === n - 1 || m.t < t[i + 1])).map(m => el('div.tip-mark', null, '◆ ', m.label)),
+        ...(gaps.some(([a, b]) => t[i] >= a - 60 && t[i] <= b) ? [el('div.tip-mark', null, 'Lücke: kein Caddy hat sich gemeldet – kein ruhiger Zeitraum')] : []));
       tip.hidden = false;
       const left = x(i) + 12;
       tip.style.left = (left + 180 > W ? x(i) - 12 - tip.offsetWidth : left) + 'px';

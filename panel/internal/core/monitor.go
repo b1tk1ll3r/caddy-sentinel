@@ -62,6 +62,9 @@ func statusOK(expect string, code int) bool {
 	return false
 }
 
+// monitorBodyLimit: how much of an answer a monitor reads.
+const monitorBodyLimit = 1 << 20
+
 // CheckOnce runs one check.
 func (m *monitorRunner) CheckOnce(ctx context.Context, mon store.Monitor) store.Check {
 	to := time.Duration(mon.TimeoutS) * time.Second
@@ -92,7 +95,13 @@ func (m *monitorRunner) CheckOnce(ctx context.Context, mon store.Monitor) store.
 		c.Ms = float64(time.Since(start).Microseconds()) / 1000
 		return c
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// read errors, the size limit and the keyword are told apart (audit
+	// L-02): an answer cut off by the backend is no "OK"
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, monitorBodyLimit+1))
+	truncated := len(body) > monitorBodyLimit
+	if truncated {
+		body = body[:monitorBodyLimit]
+	}
 	resp.Body.Close()
 	c.Ms = float64(time.Since(start).Microseconds()) / 1000
 	c.Status = resp.StatusCode
@@ -100,9 +109,16 @@ func (m *monitorRunner) CheckOnce(ctx context.Context, mon store.Monitor) store.
 	if !c.OK {
 		c.Error = "unerwarteter Status " + strconv.Itoa(resp.StatusCode)
 	}
+	if c.OK && rerr != nil {
+		c.OK = false
+		c.Error = "Antwort abgebrochen: " + shortErr(rerr)
+	}
 	if c.OK && mon.Keyword != "" && !strings.Contains(string(body), mon.Keyword) {
 		c.OK = false
 		c.Error = fmt.Sprintf("Schlüsselwort %q fehlt", mon.Keyword)
+		if truncated {
+			c.Error = fmt.Sprintf("Schlüsselwort %q nicht in den ersten %d KiB der Antwort", mon.Keyword, monitorBodyLimit>>10)
+		}
 	}
 	if c.OK && resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
 		left := time.Until(resp.TLS.PeerCertificates[0].NotAfter)

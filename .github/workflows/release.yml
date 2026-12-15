@@ -12,48 +12,96 @@ on:
         description: 'Versions-Tag (muss existieren, z. B. v1.2.3)'
         required: true
       caddy_version:
-        description: 'Caddy-Version (leer = aus go.mod, "latest" = neueste)'
+        description: 'Caddy-Version (leer = aus go.mod/go.sum des Tags, "latest" = neueste)'
         required: false
-        default: 'latest'
+        default: ''
       upgrade_waf:
-        description: 'Coraza und OWASP CRS auf die neueste Version heben'
+        description: 'Coraza und OWASP CRS auf die neueste Version heben (sonst die gelockten Versionen des Tags)'
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
 
 env:
   VERSION: ${{ inputs.version || github.ref_name }}
-  CADDY_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.caddy_version || vars.CADDY_VERSION || 'latest' }}
-  UPGRADE_WAF: ${{ (github.event_name != 'workflow_dispatch' || inputs.upgrade_waf) && '1' || '0' }}
+  # reproduzierbar (audit M-19): ein Tag baut die in go.mod/go.sum
+  # festgelegten Versionen; Abhängigkeits-Updates sind eigene, getestete
+  # Commits (Job latest-deps der CI zeigt, was neu wäre)
+  CADDY_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.caddy_version || vars.CADDY_VERSION || '' }}
+  UPGRADE_WAF: ${{ (github.event_name == 'workflow_dispatch' && inputs.upgrade_waf) && '1' || '0' }}
 
 jobs:
+  # Versionen (CADDY_VERSION, UPGRADE_WAF) einmal auflösen und mit genau
+  # diesem Stand alle Tests laufen lassen – alle Architekturen bauen danach
+  # mit denselben go.mod/go.sum.
+  resolve:
+    name: Versionen auflösen und testen
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.VERSION }}
+          fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: sentinel/go.mod
+          cache-dependency-path: '**/go.mod'
+      - name: Auflösen und testen
+        env:
+          RESOLVE_ONLY: '1'
+        run: bash ./scripts/build-release.sh
+      # Bekannte Schwachstellen in genau den aufgelösten Versionen. govulncheck
+      # meldet nur Schwachstellen, deren betroffene Funktionen tatsächlich
+      # erreichbar sind, mit Exit-Code 3 – dann wird nichts gebaut und nichts
+      # veröffentlicht. Tags wie im Release-Build.
+      - name: Schwachstellen (govulncheck)
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          set -e
+          run() { (cd "$1" && go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 -tags "$2" ./...); }
+          run sentinel coraza.disabled_operators.inspectFile
+          run caddy coraza.disabled_operators.inspectFile
+          run panel "sqlite_omit_load_extension osusergo netgo coraza.disabled_operators.inspectFile"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gomod
+          path: |
+            sentinel/go.mod
+            sentinel/go.sum
+            caddy/go.mod
+            caddy/go.sum
+            panel/go.mod
+            panel/go.sum
+          retention-days: 3
+
   build:
     name: Build linux/${{ matrix.arch }}
+    needs: resolve
     runs-on: ubuntu-24.04
     strategy:
-      fail-fast: true
+      fail-fast: false   # ein Netzwerkfehler bei einer Architektur bricht die anderen nicht ab
       matrix:
         include:
           - arch: amd64
             cc: gcc
             packages: ''
-          #- arch: arm64
-          #  cc: aarch64-linux-gnu-gcc
-          #  packages: gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          - arch: arm64
+            cc: aarch64-linux-gnu-gcc
+            packages: gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           - arch: armv7
             cc: arm-linux-gnueabihf-gcc
             packages: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.VERSION }}
           fetch-depth: 0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: stable
+          go-version-file: sentinel/go.mod
           cache-dependency-path: '**/go.mod'
 
       - name: Cross-Compiler
@@ -62,13 +110,22 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends ${{ matrix.packages }}
 
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: gomod
+          path: .
+
       - name: Build
         env:
           ARCH: ${{ matrix.arch }}
           CC: ${{ matrix.cc }}
+          # Versionen kommen aus den go.mod des resolve-Jobs
+          CADDY_VERSION: ''
+          UPGRADE_WAF: '0'
+          SKIP_TESTS: '1'
         run: bash ./scripts/build-release.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-${{ matrix.arch }}
           path: |
@@ -77,20 +134,66 @@ jobs:
             dist/linux_${{ matrix.arch }}/
           retention-days: 3
 
+  # Geräte-Client (sentinel-device): reines Go, unabhängig von Caddy und von
+  # der Architektur der Server-Builds – einmal für alle Plattformen bauen.
+  client:
+    name: Geräte-Client (Windows/Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.VERSION }}
+          fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: sentinel/go.mod
+          cache-dependency-path: '**/go.mod'
+      - name: Testen und bauen
+        env:
+          BUILD_CLIENT: only
+        run: bash ./scripts/build-release.sh
+      # wie im resolve-Job: erreichbare bekannte Schwachstellen verhindern das
+      # Release – für den Linux- und den Windows-Code
+      - name: Schwachstellen (govulncheck)
+        run: |
+          set -e
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          cd client
+          "$(go env GOPATH)/bin/govulncheck" ./...
+          GOOS=windows "$(go env GOPATH)/bin/govulncheck" ./...
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: client-dist
+          path: dist/sentinel-device-*
+          if-no-files-found: error
+          retention-days: 3
+
   release:
     name: GitHub-Release
-    needs: build
+    needs: [build, client]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write      # Herkunftsnachweis (Sigstore)
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: dist-*
           merge-multiple: true
           path: dist
 
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: client-dist
+          path: dist
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: gomod
+          path: gomod
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.VERSION }}
           path: src
@@ -108,18 +211,70 @@ jobs:
           done
           echo "$VERSION" > VERSION
           cp ../src/scripts/install.sh install.sh
-          sha256sum ./*.tar.gz install.sh | sed 's| \./| |; s|  \./|  |' > SHA256SUMS
+          # gebaute Abhängigkeiten zum Nachvollziehen (go.mod/go.sum aller Module)
+          tar -C ../gomod -czf "caddy-sentinel_${VERSION}_go-modules.tar.gz" .
+          # Geräte-Client-Dateien (sentinel-device-<version>-<os>-<arch>[.exe])
+          # gehören dazu – damit sind auch sie von der Signatur erfasst
+          sha256sum ./*.tar.gz ./sentinel-device-* install.sh | sed 's| \./| |; s|  \./|  |' > SHA256SUMS
           cat SHA256SUMS
+          # Release-Notizen: Abschnitt dieser Version aus CHANGELOG.md
+          awk -v v="## ${VERSION}" 'index($0, v) == 1 {p = 1; next} /^## / && p {exit} p' ../src/CHANGELOG.md > NOTES.md || true
+          [ -s NOTES.md ] || echo "Siehe CHANGELOG.md." > NOTES.md
 
-      - uses: softprops/action-gh-release@v2
+      # Prüfsummen signieren (SSH-Signatur, ssh-keygen -Y). install.sh und
+      # update.sh prüfen sie mit dem eingebauten öffentlichen Schlüssel
+      # (RELEASE_SIGNING_PUBKEY, = scripts/release-signing.pub) – ohne
+      # Zusatzwerkzeuge auf dem Server. Secret RELEASE_SIGNING_KEY: privater
+      # Schlüssel (ed25519, ohne Passphrase), siehe docs/INSTALL.md.
+      - name: Prüfsummen signieren
+        env:
+          SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          cd dist
+          ns=caddy-sentinel-release
+          pub=$(awk -v q="'" 'index($0, "RELEASE_SIGNING_PUBKEY=" q) == 1 { f = 1; $0 = substr($0, 25) } f { i = index($0, q); if (i) { printf "%s", substr($0, 1, i - 1); exit } print }' ../src/scripts/update.sh)
+          # offizielle Releases sind immer signiert (audit H-13)
+          if [ -z "$pub" ]; then
+            echo "::error::RELEASE_SIGNING_PUBKEY in den Skripten ist leer – ein offizielles Release muss prüfbar signiert sein (docs/INSTALL.md, Abschnitt Release-Signatur)."
+            exit 1
+          fi
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::Das Secret RELEASE_SIGNING_KEY fehlt – Release abgebrochen."
+            exit 1
+          fi
+          key=$(umask 077 && mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" >"$key"
+          ssh-keygen -Y sign -f "$key" -n "$ns" SHA256SUMS
+          # Gegenprobe mit dem Schlüssel, den install.sh/update.sh prüfen
+          printf '%s\n' "$pub" | awk -v ns="$ns" 'NF && $1 !~ /^#/ { print ns " namespaces=\"" ns "\" " $0 }' >allowed_signers
+          ssh-keygen -Y verify -f allowed_signers -I "$ns" -n "$ns" -s SHA256SUMS.sig <SHA256SUMS
+          rm -f allowed_signers
+
+      # Signierter Herkunftsnachweis der Archive (prüfbar mit
+      # "gh attestation verify <datei> --repo <owner/repo>"). Für private
+      # Repositories ohne Enterprise-Plan nicht verfügbar – dann ohne.
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        continue-on-error: true
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/sentinel-device-*
+            dist/install.sh
+            dist/SHA256SUMS
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ env.VERSION }}
           name: Caddy Sentinel ${{ env.VERSION }}
+          body_path: dist/NOTES.md
           generate_release_notes: true
           prerelease: ${{ contains(env.VERSION, '-') }}
           files: |
             dist/*.tar.gz
+            dist/sentinel-device-*
             dist/SHA256SUMS
+            dist/SHA256SUMS.sig
             dist/VERSION
             dist/install.sh
 
@@ -131,11 +286,11 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.VERSION }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: dist-*
           merge-multiple: true
@@ -144,10 +299,10 @@ jobs:
       - name: Ausführbar machen
         run: chmod +x dist/linux_*/*
 
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -161,7 +316,7 @@ jobs:
           echo "panel=ghcr.io/$owner/caddy-sentinel-panel" >> "$GITHUB_OUTPUT"
 
       - id: meta-caddy
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ steps.names.outputs.caddy }}
           tags: |
@@ -170,7 +325,7 @@ jobs:
             type=raw,value=latest,enable=${{ !contains(env.VERSION, '-') }}
 
       - id: meta-panel
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ steps.names.outputs.panel }}
           tags: |
@@ -179,12 +334,12 @@ jobs:
             type=raw,value=latest,enable=${{ !contains(env.VERSION, '-') }}
 
       - name: Caddy-Image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/docker/Dockerfile.release
           target: caddy
-          platforms: linux/amd64,linux/arm/v7
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
           push: true
           tags: ${{ steps.meta-caddy.outputs.tags }}
           labels: ${{ steps.meta-caddy.outputs.labels }}
@@ -193,12 +348,12 @@ jobs:
           cache-to: type=gha,mode=max,scope=caddy
 
       - name: Panel-Image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/docker/Dockerfile.release
           target: panel
-          platforms: linux/amd64,linux/arm/v7
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
           push: true
           tags: ${{ steps.meta-panel.outputs.tags }}
           labels: ${{ steps.meta-panel.outputs.labels }}

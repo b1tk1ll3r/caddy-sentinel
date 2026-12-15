@@ -3,7 +3,9 @@ package core
 import (
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -17,8 +19,10 @@ import (
 
 	"github.com/b1tk1ll3r/caddy-sentinel/panel/internal/caddyx"
 	"github.com/b1tk1ll3r/caddy-sentinel/panel/internal/legal"
+	"github.com/b1tk1ll3r/caddy-sentinel/panel/internal/pwcheck"
 	"github.com/b1tk1ll3r/caddy-sentinel/panel/internal/store"
 	"github.com/b1tk1ll3r/caddy-sentinel/sentinel/geoip"
+	"github.com/b1tk1ll3r/caddy-sentinel/sentinel/protocol"
 )
 
 // ---------------------------------------------------------------- GeoIP (panel side)
@@ -132,22 +136,9 @@ func (s *Server) handleFeedSave(w http.ResponseWriter, r *http.Request) {
 	if id := r.PathValue("id"); id != "" {
 		f.ID = id
 	}
-	if f.ID == "" {
-		f.ID = slugify(f.Name)
-	}
-	if !feedIDRe.MatchString(f.ID) || f.Name == "" {
-		writeErr(w, 400, "Name/ID ungültig")
+	if err := normalizeFeed(&f); err != nil {
+		writeErr(w, 400, err.Error())
 		return
-	}
-	if f.URL != "" {
-		u, err := url.Parse(f.URL)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
-			writeErr(w, 400, "ungültige URL")
-			return
-		}
-	}
-	if f.IntervalMin <= 0 {
-		f.IntervalMin = 360
 	}
 	if err := s.e.Store.PutFeed(&f, nil); err != nil {
 		writeErr(w, 500, err.Error())
@@ -166,6 +157,29 @@ func (s *Server) handleFeedSave(w http.ResponseWriter, r *http.Request) {
 	}
 	s.e.Rebuild("feed saved")
 	writeJSON(w, 200, f)
+}
+
+// normalizeFeed checks a feed (from the interface or a backup).
+func normalizeFeed(f *store.Feed) error {
+	if f.ID == "" {
+		f.ID = slugify(f.Name)
+	}
+	if !feedIDRe.MatchString(f.ID) || f.Name == "" {
+		return errors.New("Name/ID ungültig")
+	}
+	if f.URL != "" {
+		u, err := url.Parse(f.URL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return errors.New("ungültige URL")
+		}
+	}
+	if f.IntervalMin <= 0 {
+		f.IntervalMin = 360
+	}
+	if len(f.Content) > maxJSONBody {
+		return errors.New("Inhalt zu groß")
+	}
+	return nil
 }
 
 func (s *Server) handleFeedDelete(w http.ResponseWriter, r *http.Request) {
@@ -259,17 +273,36 @@ func (s *Server) handleMonitorSave(w http.ResponseWriter, r *http.Request) {
 	if id := r.PathValue("id"); id != "" {
 		m.ID = id
 	}
+	if err := normalizeMonitor(&m); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if err := s.e.Store.PutMonitor(m); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	s.e.mon.Kick()
+	writeJSON(w, 200, m)
+}
+
+var monitorIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// normalizeMonitor checks a monitor (from the interface or a backup).
+func normalizeMonitor(m *store.Monitor) error {
 	if m.ID == "" {
 		m.ID = "m-" + RandomToken(4)
 	}
+	if !monitorIDRe.MatchString(m.ID) {
+		return errors.New("ungültige ID")
+	}
 	u, err := url.Parse(m.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		writeErr(w, 400, "ungültige URL (http:// oder https://)")
-		return
+		return errors.New("ungültige URL (http:// oder https://)")
 	}
 	if m.Name == "" {
 		m.Name = u.Host
 	}
+	m.Name = truncateStr(m.Name, 200)
 	if m.IntervalS <= 0 {
 		m.IntervalS = 60
 	} else if m.IntervalS < 15 {
@@ -278,12 +311,7 @@ func (s *Server) handleMonitorSave(w http.ResponseWriter, r *http.Request) {
 	if m.TimeoutS <= 0 || m.TimeoutS > 60 {
 		m.TimeoutS = 10
 	}
-	if err := s.e.Store.PutMonitor(m); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	s.e.mon.Kick()
-	writeJSON(w, 200, m)
+	return nil
 }
 
 func (s *Server) handleMonitorDelete(w http.ResponseWriter, r *http.Request) {
@@ -390,6 +418,23 @@ type Backup struct {
 	// OIDC: the OpenID Provider with its applications (secret hashes).
 	// Signing keys are not part of the backup – new ones are created.
 	OIDC *IdPConfig `json:"oidc,omitempty"`
+	// Device approval: settings and devices (token hashes, no addresses).
+	DeviceConfig *DeviceConfig  `json:"device_config,omitempty"`
+	Devices      []backupDevice `json:"devices,omitempty"`
+	// Threat history settings, password rules, firewall lists (token hashes).
+	ThreatConfig   *ThreatConfig     `json:"threat_config,omitempty"`
+	PasswordConfig *pwcheck.Config   `json:"password_config,omitempty"`
+	Blocklists     []backupBlocklist `json:"blocklists,omitempty"`
+}
+
+type backupBlocklist struct {
+	store.Blocklist
+	TokenHash string `json:"token_hash"`
+}
+
+type backupDevice struct {
+	store.Device
+	TokenHash string `json:"token_hash"`
 }
 
 type backupPasskey struct {
@@ -412,16 +457,34 @@ type backupToken struct {
 
 // handleBackup: GET /api/backup – unencrypted, for scripts (admin only).
 func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
-	b := s.buildBackup()
+	b, err := s.buildBackup()
+	if err != nil {
+		writeErr(w, 500, "Sicherung unvollständig – nicht erstellt: "+err.Error())
+		return
+	}
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="caddy-sentinel-backup-%s.json"`, time.Now().Format("2006-01-02")))
 	writeJSON(w, 200, b)
 }
 
-func (s *Server) buildBackup() Backup {
+// backupVersion: format version written by this release. Version 3
+// (v1.5.1) adds nothing incompatible; restores accept 1 to 3 and refuse
+// files of newer releases (audit L-03).
+const backupVersion = 3
+
+func (s *Server) buildBackup() (Backup, error) {
 	st := s.e.Settings()
-	b := Backup{Format: "caddy-sentinel-backup", Version: 1, Created: time.Now().Unix(), Settings: &st,
+	b := Backup{Format: "caddy-sentinel-backup", Version: backupVersion, Created: time.Now().Unix(), Settings: &st,
 		Policies: s.e.Policies(), Rulesets: s.e.Rulesets()}
-	fs, _ := s.e.Store.ListFeeds()
+	// a part that cannot be read fails the backup – no silently incomplete
+	// file (audit M-12)
+	var firstErr error
+	note := func(what string, err error) {
+		if err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("%s: %w", what, err)
+		}
+	}
+	fs, err := s.e.Store.ListFeeds()
+	note("Feeds", err)
 	for _, f := range fs {
 		if f.URL == "" { // manual feeds carry their content
 			if full, err := s.e.Store.GetFeed(f.ID, true); err == nil {
@@ -430,25 +493,46 @@ func (s *Server) buildBackup() Backup {
 		}
 		b.Feeds = append(b.Feeds, f)
 	}
-	b.Monitors, _ = s.e.Store.ListMonitors()
-	b.Version = 2
-	if us, err := s.e.Store.DirUsers(); err == nil {
+	b.Monitors, err = s.e.Store.ListMonitors()
+	note("Monitore", err)
+	us, err := s.e.Store.DirUsers()
+	note("Konten", err)
+	if err == nil {
 		for _, u := range us {
 			if u.Source == store.SourceLocal {
 				b.Accounts = append(b.Accounts, backupAccount{DirUser: u, PWHash: u.PWHash, TOTPSecret: u.TOTPSecret, Recovery: u.Recovery})
 			}
 		}
 	}
-	if ts, err := s.e.Store.SiteTokens(""); err == nil {
-		for _, t := range ts {
-			b.SiteTokens = append(b.SiteTokens, backupToken{SiteToken: t, Hash: t.Hash})
-		}
+	ts, err := s.e.Store.SiteTokens("")
+	note("Zugriffstoken", err)
+	for _, t := range ts {
+		b.SiteTokens = append(b.SiteTokens, backupToken{SiteToken: t, Hash: t.Hash})
 	}
-	b.TempEntries, _ = s.e.Store.TempEntries("")
+	b.TempEntries, err = s.e.Store.TempEntries("")
+	note("befristete Einträge", err)
 	if ic := s.e.idpConfig(); ic.Enabled || len(ic.Clients) > 0 {
 		b.OIDC = ic
 	}
-	if pks, err := s.e.Store.Passkeys(""); err == nil {
+	tc, pc := s.e.threatConfig(), s.e.passwordConfig()
+	b.ThreatConfig, b.PasswordConfig = &tc, &pc
+	bls, err := s.e.Store.Blocklists()
+	note("Firewall-Listen", err)
+	for _, bl := range bls {
+		b.Blocklists = append(b.Blocklists, backupBlocklist{Blocklist: *bl, TokenHash: bl.TokenHash})
+	}
+	if dc := s.e.deviceConfig(); dc.Enabled || dc.EnrollKeyHash != "" {
+		b.DeviceConfig = &dc
+	}
+	ds, err := s.e.Store.Devices()
+	note("Geräte", err)
+	for _, d := range ds {
+		d.Addrs = nil
+		b.Devices = append(b.Devices, backupDevice{Device: d, TokenHash: d.TokenHash})
+	}
+	pks, err := s.e.Store.Passkeys("")
+	note("Passkeys", err)
+	if err == nil {
 		local := map[string]bool{}
 		for _, a := range b.Accounts {
 			local[strings.ToLower(a.Username)] = true
@@ -459,7 +543,7 @@ func (s *Server) buildBackup() Backup {
 			}
 		}
 	}
-	return b
+	return b, firstErr
 }
 
 // restoreMu serialises restores (each can take a lot of memory and CPU).
@@ -476,6 +560,8 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		Encrypted *encBackup `json:"encrypted"`
 		Password  string     `json:"password"`
 		Settings  bool       `json:"settings"`
+		// DryRun: only check the file and report what would be imported
+		DryRun bool `json:"dry_run"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, 400, "Datei ist kein gültiges Backup: "+err.Error())
@@ -496,6 +582,22 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 	b := req.Backup
 	if b.Format != "caddy-sentinel-backup" {
 		writeErr(w, 400, "Datei ist kein Caddy-Sentinel-Backup")
+		return
+	}
+	if b.Version < 1 || b.Version > backupVersion {
+		writeErr(w, 400, fmt.Sprintf("Backup-Format Version %d wird nicht unterstützt (diese Version liest 1 bis %d) – mit einer passenden Sentinel-Version wiederherstellen", b.Version, backupVersion))
+		return
+	}
+	// check everything first: an invalid entry stops the restore before
+	// anything is changed (audit M-13)
+	if errs := s.e.validateBackup(&b, req.Settings); len(errs) > 0 {
+		writeJSON(w, 400, map[string]any{"error": fmt.Sprintf("Backup enthält %d ungültige Einträge – nichts übernommen", len(errs)), "errors": errs, "imported": map[string]int{}})
+		return
+	}
+	if req.DryRun {
+		plan := map[string]int{"policies": len(b.Policies), "rulesets": len(b.Rulesets), "feeds": len(b.Feeds), "monitors": len(b.Monitors),
+			"accounts": len(b.Accounts), "site_tokens": len(b.SiteTokens), "temp_entries": len(b.TempEntries), "devices": len(b.Devices), "blocklists": len(b.Blocklists)}
+		writeJSON(w, 200, map[string]any{"dry_run": true, "plan": plan, "version": b.Version, "errors": []string{}})
 		return
 	}
 	var errs []string
@@ -519,7 +621,9 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if content != nil {
-			_, _ = s.e.feeds.SetContent(f.ID, *content)
+			if _, err := s.e.feeds.SetContent(f.ID, *content); err != nil {
+				errs = append(errs, "Feed "+f.Name+" (Inhalt): "+err.Error())
+			}
 		}
 		n["feeds"]++
 	}
@@ -531,7 +635,9 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, m := range b.Monitors {
-		if err := s.e.Store.PutMonitor(m); err == nil {
+		if err := s.e.Store.PutMonitor(m); err != nil {
+			errs = append(errs, "Monitor "+m.Name+": "+err.Error())
+		} else {
 			n["monitors"]++
 		}
 	}
@@ -579,7 +685,9 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 			n["site_tokens_skipped"]++
 			continue
 		}
-		if err := s.e.Store.CreateSiteToken(&tt); err == nil {
+		if err := s.e.Store.CreateSiteToken(&tt); err != nil {
+			errs = append(errs, "Zugriffstoken "+tt.Name+": "+err.Error())
+		} else {
 			n["site_tokens"]++
 		}
 	}
@@ -603,6 +711,66 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		}
 		idpSaveMu.Unlock()
 	}
+	for _, bd := range b.Devices {
+		d := bd.Device
+		d.TokenHash, d.Addrs = bd.TokenHash, nil
+		if len(d.TokenHash) != 64 || d.ID == "" {
+			continue
+		}
+		if _, err := s.e.Store.Device(d.ID); err == nil {
+			continue // keep existing devices
+		}
+		if _, err := s.e.Store.DeviceByTokenHash(d.TokenHash); err == nil {
+			continue
+		}
+		if d.Status != store.DeviceActive && d.Status != store.DevicePending {
+			d.Status = store.DeviceDisabled
+		}
+		if err := s.e.Store.CreateDevice(&d); err != nil {
+			errs = append(errs, "Gerät "+d.Name+": "+err.Error())
+		} else {
+			n["devices"]++
+		}
+	}
+	for _, bb := range b.Blocklists {
+		bl := bb.Blocklist
+		bl.TokenHash = bb.TokenHash
+		if len(bl.TokenHash) != 64 || bl.ID == "" {
+			continue
+		}
+		if _, err := s.e.Store.Blocklist(bl.ID); err == nil {
+			continue
+		}
+		if _, err := s.e.Store.BlocklistByToken(bl.TokenHash); err == nil {
+			continue
+		}
+		bl.LastFetch, bl.LastIP, bl.LastFormat, bl.Fetches = 0, "", "", 0
+		if err := s.e.Store.CreateBlocklist(&bl); err != nil {
+			errs = append(errs, "Firewall-Liste "+bl.Name+": "+err.Error())
+		} else {
+			n["blocklists"]++
+		}
+	}
+	if req.Settings && b.ThreatConfig != nil {
+		if err := s.e.saveThreatConfig(*b.ThreatConfig); err != nil {
+			errs = append(errs, "Angreifer-Historie: "+err.Error())
+		}
+	}
+	if req.Settings && b.PasswordConfig != nil {
+		if err := s.e.Store.SetSetting("passwords", *b.PasswordConfig); err != nil {
+			errs = append(errs, "Passwortregeln: "+err.Error())
+		} else {
+			s.e.setMu.Lock()
+			pc := *b.PasswordConfig
+			s.e.pwCfg = &pc
+			s.e.setMu.Unlock()
+		}
+	}
+	if req.Settings && b.DeviceConfig != nil {
+		if err := s.e.saveDeviceConfig(*b.DeviceConfig); err != nil {
+			errs = append(errs, "Geräte-Freigabe: "+err.Error())
+		}
+	}
 	for _, t := range b.TempEntries {
 		tt := t
 		// the same rules as for entries created in the interface; global
@@ -615,7 +783,9 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 			n["temp_entries_skipped"]++
 			continue
 		}
-		if s.e.Store.PutTempEntry(&tt) == nil {
+		if err := s.e.Store.PutTempEntry(&tt); err != nil {
+			errs = append(errs, "Befristeter Eintrag "+tt.Value+": "+err.Error())
+		} else {
 			n["temp_entries"]++
 		}
 	}
@@ -627,10 +797,126 @@ func (s *Server) handleBackupRestore(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.e.Rebuild("backup restore")
+	s.e.bumpExport()
 	if errs == nil {
-		errs = []string{}
+		writeJSON(w, 200, map[string]any{"imported": n, "errors": []string{}})
+		return
 	}
-	writeJSON(w, 200, map[string]any{"imported": n, "errors": errs})
+	// partly applied: never a plain success (207, the list says what failed)
+	writeJSON(w, http.StatusMultiStatus, map[string]any{"imported": n, "errors": errs, "partial": true})
+}
+
+// validateBackup checks and normalises every object of a backup before
+// anything is applied (the same checks as in the interface).
+func (e *Engine) validateBackup(b *Backup, settings bool) []string {
+	var errs []string
+	bad := func(what string, err error) {
+		if err != nil && len(errs) < 200 {
+			errs = append(errs, what+": "+err.Error())
+		}
+	}
+	seen := map[string]bool{}
+	dup := func(kind, id string) bool {
+		k := kind + "|" + id
+		if seen[k] {
+			errs = append(errs, kind+" "+id+": doppelt im Backup")
+			return true
+		}
+		seen[k] = true
+		return false
+	}
+	for _, rs := range b.Rulesets {
+		if rs == nil || rs.Name == "" || (rs.ID != "" && !idRe(rs.ID)) {
+			bad("Regelsatz", errors.New("Name/ID ungültig"))
+			continue
+		}
+		if dup("Regelsatz", rs.ID) {
+			continue
+		}
+		if _, es := CompileRules(rs.Rules); len(es) > 0 {
+			bad("Regelsatz "+rs.Name, errors.New(strings.Join(es, "; ")))
+		}
+	}
+	for _, p := range b.Policies {
+		if p == nil || p.Name == "" || (p.ID != "" && !idRe(p.ID)) {
+			bad("Policy", errors.New("Name/ID ungültig"))
+			continue
+		}
+		if dup("Policy", p.ID) {
+			continue
+		}
+		if !protocol.ValidDeviceMode(p.Devices.Mode) {
+			bad("Policy "+p.Name, fmt.Errorf("Geräte-Freigabe: unbekannter Modus %q", p.Devices.Mode))
+		}
+	}
+	for i := range b.Feeds {
+		bad("Feed "+b.Feeds[i].Name, normalizeFeed(&b.Feeds[i]))
+		dup("Feed", b.Feeds[i].ID)
+	}
+	for i := range b.Monitors {
+		bad("Monitor "+b.Monitors[i].Name, normalizeMonitor(&b.Monitors[i]))
+		dup("Monitor", b.Monitors[i].ID)
+	}
+	for i := range b.Blocklists {
+		bl := &b.Blocklists[i]
+		if len(bl.TokenHash) != 64 || !isHexStr(bl.TokenHash) || bl.ID == "" || !blocklistIDRe.MatchString(bl.ID) {
+			bad("Firewall-Liste "+bl.Name, errors.New("ID oder Token-Hash ungültig"))
+			continue
+		}
+		dup("Firewall-Liste", bl.ID)
+		req := blocklistReq{Name: bl.Name, Config: defaultBlocklistConfig()}
+		if err := json.Unmarshal(bl.Config, &req.Config); err != nil {
+			bad("Firewall-Liste "+bl.Name, err)
+			continue
+		}
+		if err := req.clean(); err != nil {
+			bad("Firewall-Liste "+bl.Name, err)
+			continue
+		}
+		bl.Name = req.Name
+		bl.Config, _ = json.Marshal(req.Config)
+	}
+	for i := range b.Devices {
+		d := &b.Devices[i]
+		if len(d.TokenHash) != 64 || !isHexStr(d.TokenHash) || d.ID == "" {
+			bad("Gerät "+d.Name, errors.New("ID oder Token-Hash ungültig"))
+		}
+		dup("Gerät", d.ID)
+	}
+	for _, a := range b.Accounts {
+		if a.Username == "" || (a.PWHash == "" && !strings.Contains(a.Email, "@")) {
+			bad("Konto", errors.New("Name oder Passwort-Hash fehlt (Konten ohne Passwort brauchen eine E-Mail-Adresse)"))
+		}
+		dup("Konto", strings.ToLower(a.Username))
+	}
+	if settings {
+		if b.PasswordConfig != nil {
+			bad("Passwortregeln", validatePasswordConfig(b.PasswordConfig))
+		}
+		if b.ThreatConfig != nil {
+			tc := *b.ThreatConfig
+			bad("Angreifer-Historie", tc.validate())
+		}
+		if b.DeviceConfig != nil {
+			dc := *b.DeviceConfig
+			bad("Geräte-Freigabe", dc.validate())
+		}
+		if b.Settings != nil {
+			for _, n := range append(append([]string{}, b.Settings.Trusted...), b.Settings.IDS.NeverBan...) {
+				if !validIPOrCIDR(strings.TrimSpace(n)) {
+					bad("Einstellungen", fmt.Errorf("ungültige IP/CIDR %q", n))
+				}
+			}
+		}
+	}
+	return errs
+}
+
+var blocklistIDRe = regexp.MustCompile(`^bl-[A-Za-z0-9_-]{1,40}$`)
+
+func isHexStr(s string) bool {
+	_, err := hex.DecodeString(s)
+	return err == nil
 }
 
 // ---------------------------------------------------------------- e-mail

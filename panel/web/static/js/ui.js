@@ -43,7 +43,7 @@ export const $ = (sel, root = document) => root.querySelector(sel);
 // ---------------------------------------------------------------- API
 
 export class ApiError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  constructor(status, message, data) { super(message); this.status = status; this.data = data; }
 }
 
 export async function api(path, { method = 'GET', body, signal, inst } = {}) {
@@ -66,7 +66,7 @@ export async function api(path, { method = 'GET', body, signal, inst } = {}) {
   }
   const ct = res.headers.get('content-type') || '';
   const data = ct.includes('json') ? await res.json() : await res.text();
-  if (!res.ok) throw new ApiError(res.status, (data && data.error) || res.statusText);
+  if (!res.ok) throw new ApiError(res.status, (data && data.error) || res.statusText, data);
   return data;
 }
 
@@ -231,6 +231,10 @@ export const ACTIONS = {
   bot_limit: 'Crawler gebremst',
   bot_fake: 'Falscher Suchmaschinen-Bot',
   auth_token: 'Token ungültig',
+  device: 'Gerät nicht freigegeben',
+  stale_state: 'Kein/veralteter Zustand',
+  policy_missing: 'Policy fehlt',
+  waf_error: 'WAF-Prüfung fehlgeschlagen',
 };
 
 // actions after which the request was still served; "test:…" are decisions
@@ -446,8 +450,8 @@ export const ROLES = [
   ['viewer', 'Leser', 'nur lesen'],
 ];
 export const roleLabel = (r) => (ROLES.find(x => x[0] === r) || [r, r])[1];
-const CAPS = { admin: ['config', 'policy', 'bans', 'admin'], editor: ['config', 'policy', 'bans'], support: ['bans'], viewer: [] };
-/** Whether the logged-in user may do something (config | policy | bans | admin). */
+const CAPS = { admin: ['config', 'policy', 'bans', 'firewall', 'admin'], editor: ['config', 'policy', 'bans', 'firewall'], support: ['bans'], viewer: [] };
+/** Whether the logged-in user may do something (config | policy | bans | firewall | admin). */
 export function can(cap) {
   const role = window.__status?.user?.role || 'viewer';
   return (CAPS[role] || []).includes(cap);

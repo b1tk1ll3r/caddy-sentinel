@@ -2,6 +2,242 @@
 
 Format: je Version ein Abschnitt `## vX.Y.Z`; der Release-Workflow übernimmt ihn als Release-Notizen.
 
+## v1.8.0
+
+Sperrinformationen für die interne CA: RFC 9608, Sperrliste (CRL) und OCSP. Handbuch Kapitel 8.8.1.
+
+### Neu im Caddy-Build (Modul `sentinel/pkirev`)
+
+- **Issuer `internal_extended`:** Er stellt Zertifikate aus Caddys interner CA aus wie `tls internal` und fügt je nach Einstellung hinzu:
+  - `no_rev_avail`: die Erweiterung noRevAvail nach RFC 9608 (OID 2.5.29.56, nicht kritisch, Wert NULL). Schließt CRL und OCSP aus, wie es die RFC verlangt.
+  - `crl`, `ocsp`, `ca_issuers` mit `pki_url`: CRL-Verteilpunkt, OCSP-Adresse und Ausstellerzertifikat (AIA).
+  - Eigene Adressen mit `crl_distribution_point`, `ocsp_server` und `issuing_certificate_url`, darin werden `{ca}` und `{ski}` ersetzt.
+  - Jede Variante hat einen eigenen Speicherbereich: Nach einem Wechsel stellt Caddy sofort passende Zertifikate aus.
+- **Rotation der Intermediates:** Jede Sperrliste gehört zu genau einem Aussteller (`/crl/<ca>/<ski>.crl`). Der Issuer bewahrt jedes Intermediate samt Schlüssel im Caddy-Speicher auf. So bleiben Sperrlisten und OCSP-Antworten für Zertifikate früherer Intermediates bis zu deren Ablauf möglich. Wechselt das Intermediate während einer Ausstellung, wiederholt der Issuer sie mit den richtigen Adressen.
+- **Handler `sentinel_pki` (Verteilpunkt):**
+  - Er liefert die Sperrlisten (DER, signiert mit `x509.CreateRevocationList`, CRL-Nummer wächst auch über Neustarts) und einen OCSP-Responder nach RFC 6960 (GET und POST, Status gültig/gesperrt/unbekannt) aus, dazu Root- und Ausstellerzertifikat.
+  - Gültigkeit von CRL (Standard 4h) und OCSP-Antworten (Standard 1h) ist einstellbar.
+  - Nach jeder Sperre wird sofort neu signiert.
+- **Admin-API `/sentinel/pki/`:**
+  - Zertifikate sperren, auch eine vorläufige Sperre (certificateHold), die sich wieder aufheben lässt.
+  - Sie liefert den Stand der Sperrlisten und Abrufzahlen.
+  - Die Sperrliste liegt neben der CA im Caddy-Speicher. Instanzen mit gemeinsamem Speicher teilen sie, Änderungen laufen unter der Speichersperre.
+  - Beim Sperren entfernt das Modul gespeicherte OCSP-Staples des Namens, damit Caddy nach einem Neustart sofort ein neues Zertifikat holt.
+- **Fernverwaltung:** Der Agent lässt Lesezugriffe auf `/sentinel/pki/` zu. Sperren verlangt Vollzugriff.
+
+### Neu im Panel (*Interne CA*)
+
+- Abschnitt **„Sperrinformationen“**:
+  - Sites der CA mit ihren Sperrangaben, Verteilpunkte, Sperrlisten je Aussteller (Nummer, Gültigkeit, Einträge, Download) und gesperrte Zertifikate.
+  - Hinweise auf fehlende oder per HTTPS erreichbare Verteilpunkte, als Warnung auch in der Übersicht.
+- **Site umstellen** per Dialog:
+  - Keine Angabe, RFC 9608, CRL, OCSP oder CRL + OCSP, optional mit AIA.
+  - Die Verteilpunkt-Site legt das Panel auf Wunsch an.
+  - Vorschau mit Unterschieden und Prüfung durch Caddy, danach wird die Caddyfile als Version gespeichert.
+  - CA, Laufzeit, `sign_with_root` und andere tls-Einstellungen bleiben.
+- **Zertifikat sperren** aus der Detailansicht, mit Grund und Notiz:
+  - Der Dialog erklärt, ob und wann die Sperre bei Clients ankommt, z. B. dass RFC-9608-Zertifikate nicht wirksam gesperrt werden können.
+  - Das Audit-Log vermerkt die Sperre.
+- Liste „Ausgestellte Zertifikate“ mit Spalte „Sperrinfo“. Die Details zeigen CRL- und OCSP-Adressen sowie wer wann aus welchem Grund gesperrt hat.
+
+### Hinweise
+
+- Caddy (und bei entfernten Instanzen den Agenten) mit dieser Version bauen. Ohne das Modul zeigt das Panel einen Hinweis und bietet keine Umstellung an.
+- Ob ein Client Sperren prüft, entscheidet der Client. Browser prüfen bei privaten CAs oft gar nicht oder nur weich. Windows, Java, .NET und OpenSSL/curl mit Sperrprüfung werten CRL und OCSP aus.
+- Mit OCSP ersetzt Caddy ein gesperrtes eigenes Zertifikat von selbst, in der Regel innerhalb einer Stunde. Ohne OCSP geschieht das erst bei der nächsten Erneuerung.
+
+## v1.7.0
+
+Anmeldung ohne Passwort per E-Mail (Magic Link). Handbuch Kapitel 7.16.
+
+### Neu: Ohne Passwort per E-Mail anmelden
+
+- Zugangskonten mit E-Mail-Adresse melden sich auf Wunsch mit einem **Link oder achtstelligen Code aus der E-Mail** an. Das gilt für den Site-Login und die Anmelde-Adresse des OIDC-Servers, auch mit Rückkehr zur Anwendung.
+- **Schalter in der Administration:** *Site-Login & Konten › Self-Service › „Anmeldung per E-Mail“* (Standard: aus) mit Gültigkeit von 5 bis 60 Minuten (Standard 15). Je Policy im Reiter „Anmeldung“ abschaltbar („Per E-Mail anmelden“). Ausschalten macht offene Links sofort ungültig.
+- **Der zweite Faktor bleibt:** Konten mit Authenticator-App oder Passkey, Policies mit 2FA-Pflicht und OIDC-Anwendungen mit „2FA verlangen“ fragen ihn nach der E-Mail weiterhin ab.
+- **Schutz:**
+  - Link und Code gelten nur einmal und nur auf der Site und Policy der Anforderung.
+  - Ein geöffneter Link meldet erst nach dem Klick auf „Jetzt anmelden“ an, damit Mail-Scanner ihn nicht verbrauchen.
+  - Der Code gilt nur im anfordernden Browserfenster und ist nach 5 Fehlversuchen ungültig.
+  - Die Antwort verrät nie, ob ein Konto existiert. Anfragen und E-Mails sind begrenzt.
+  - Das Panel speichert nur Hashes. Sperren, Löschen oder Abmelden eines Kontos verwirft offene Links.
+- **Konten ohne Passwort:** „Zugangskonto anlegen“ bietet bei eingeschalteter Funktion „ohne Passwort – nur per E-Mail-Link“. Die Kontenliste kennzeichnet diese Konten. Auf „Mein Konto“ entfällt „Passwort ändern“. Self-Service-Änderungen bestätigt das Konto mit dem 2FA-Code oder einer frischen Anmeldung. Backups mit solchen Konten lassen sich wiederherstellen.
+- Anmeldeprotokoll: „Anmeldelink angefordert“, Anmeldung mit Methode „E-Mail-Link“ bzw. „E-Mail-Code“. Ereignis, wenn die E-Mail nicht verschickt werden kann. Warnung, wenn die Funktion ohne SMTP eingeschaltet ist.
+
+### Hinweise
+
+- Panel und Agenten gemeinsam aktualisieren: Ältere Agenten zeigen die Option nicht an, ältere Panels kennen die Schritte nicht.
+- Die Sicherheit dieser Anmeldung hängt am Postfach. Für Konten mit weitreichenden Rechten einen zweiten Faktor einrichten oder die Option an der Policy abschalten.
+
+## v1.6.0
+
+Post-Quanten-Verschlüsselung sichtbar und steuerbar. Handbuch Kapitel 8.9.
+
+### Neu: TLS & Verschlüsselung
+
+- Neue Seite *Schutz › TLS & Verschlüsselung*: je Site die TLS-Einstellung (ML-KEM + klassisch, nur Post-Quanten, nur klassisch, kein HTTPS), der tatsächlich ausgehandelte Schlüsselaustausch (Anteil quantensicher/klassisch/HTTP, TLS-Version), HSTS-Status der Policy und Hinweise zur Härtung; https-Backends mit ML-KEM-Status und Zertifikatsprüfung.
+- **„Nur Post-Quanten“ per Klick:** setzt `protocols tls1.3` und `curves x25519mlkem768` im tls-Block der Site (bestehende tls-Einstellungen bleiben), mit Vorschau, Caddy-Prüfung, Liste der betroffenen Clients und Version im Editor-Verlauf; „Standard“ nimmt es zurück. Auch im Site-Assistenten wählbar.
+- Agent: meldet TLS-Version und Schlüsselaustausch jeder Anfrage (exakte Zähler je Host, unabhängig von der Stichprobe; in den Anfrage-Details unter „Verschlüsselung“).
+- Warnungen: Site mit `curves` ohne ML-KEM, Backend mit `tls_insecure_skip_verify`, Backend-Verbindung mit `tls_curves` ohne ML-KEM.
+
+### Hinweise
+
+- Caddy (ab v2.10, hier v2.11.9) bietet X25519MLKEM768 bereits standardmäßig an; ohne Änderung an der Caddyfile sind Verbindungen aktueller Browser schon quantensicher. Die Seite macht das prüfbar und warnt, wenn eine Konfiguration es abschaltet.
+- Die TLS-Zahlen beginnen mit dem Update (Agenten älterer Versionen melden keine).
+
+## v1.5.1
+
+Sicherheits- und Korrektheitsrelease zum externen Audit von v1.5.0. Schwerpunkt: Firewall-Listen als sicherheitskritische Veröffentlichung, Agent-Verhalten bei fehlendem oder veraltetem Zustand, einheitliche Prüfung von Massensperren. Handbuch Kapitel 1.2, 6.5, 6.9, 6.10, 9.7, 10.7, 11.4, 12 und 13.
+
+### Wichtig beim Update – geänderte Voreinstellungen
+
+- **Agent ohne Zustand antwortet mit 503** (vorher: ungeprüft durchlassen). Betrifft nur den allerersten Start ohne Cache-Datei und ohne erreichbares Panel; ACME-Prüfungen kommen durch. Altes Verhalten: globale Option `fail_open`. `fail_closed` ist damit überflüssig und wird ignoriert.
+- **`sentinel <policy-id>` fällt nicht mehr zurück.** Fehlt die genannte Policy auf einer Instanz (gelöscht oder einer anderen Instanz zugeordnet), antwortet die Site mit 503 statt mit der Host- oder Standard-Policy. Die Seite „Sites“ zeigt dann „Policy fehlt“ – vor dem Update prüfen.
+- **Firewall-Listen werten nur Belege im Zeitraum aus, nichts aus dem IDS-Probebetrieb und Belege einer einzelnen entfernten Instanz nur, wenn die Liste sie nennt.** Läuft das Panel ohne eigenes Caddy, müssen die vertrauenswürdigen Instanzen in jeder Liste eingetragen werden, sonst bleibt sie leer. Bestehende Historien werden einmalig dem Tag ihrer letzten Sichtung zugeordnet. Neue Adressen warten (abschaltbar) auf die Scanner-Prüfung.
+- **Windows-Firewall:** jede Liste hat eine eigene Regelgruppe „Caddy Sentinel <Listen-ID>“; der erste Lauf entfernt die Regeln der alten gemeinsamen Gruppe „Caddy Sentinel“. **MikroTik:** Import über die Zwischenliste `<name>-new`, ohne `on-error`.
+- **Rollen:** „immer/nie sperren“ für Firewall-Listen und Kampagnen-Aktionen brauchen jetzt die Rolle Bearbeiter (neue Berechtigung „firewall“); Support setzt weiter einzelne Sperren.
+- **Releases müssen signiert sein:** `install.sh` und `caddy-sentinel-update` laden ohne Signaturschlüssel nichts mehr (nur mit `--skip-signature`), die Release-Action bricht ohne Schlüssel ab. **Vor dem Veröffentlichen von v1.5.1 den Signaturschlüssel einrichten** (docs/INSTALL.md, „Signaturschlüssel für Releases einrichten“).
+- Builds verwenden die in `go.mod`/`go.sum` festgelegten Versionen (jetzt für alle Module eingecheckt; Caddy v2.11.9, Coraza v3.8.1, CRS v4.25.0); „latest“ nur noch ausdrücklich (`UPGRADE=1 ./build.sh`, Release-Eingabe).
+
+### Agent (Caddy-Modul)
+
+- `max_state_age <dauer>` global und pro Site: Hat der Agent so lange nichts vom Panel gehört, antworten Sites mit 503 (Aktion `stale_state`). Das Alter überlebt Neustarts (Zeit der Cache-Datei).
+- WAF im Block-Modus: Anfragen, die sich nicht vollständig prüfen lassen (Body-Lese- oder Spool-Fehler), werden abgelehnt (400, Aktion `waf_error`) statt durchgereicht.
+- Gerätefreigabe: Gruppen und Ablauf gelten je Gerät; mehrere Geräte hinter einer Adresse leihen sich keine Gruppe und keine Gültigkeit mehr. Die Oberfläche weist bei „nur Gerät“/„Gerät oder Anmeldung“ darauf hin, dass die Adresse freigegeben wird, nicht das Gerät.
+- Neue Blockseiten „Vorübergehend nicht verfügbar“ und „Anfrage nicht prüfbar“.
+
+### Panel: Zustand für die Agenten
+
+- Ein Zustand, dem Sperren, Widerrufe, befristete Einträge oder Geräte fehlen würden (Datenbank-Lesefehler), wird nicht veröffentlicht; die Agenten behalten den letzten vollständigen, das Panel versucht es alle 10 Sekunden erneut und warnt.
+
+### Firewall-Listen
+
+- Schutzlisten, die sich nicht lesen lassen, lassen die Liste scheitern (503 + `Retry-After`) – nie eine Liste ohne Schutzprüfung.
+- Geschützt sind zusätzlich alle von den Agenten gemeldeten Schnittstellen-Adressen der Instanzen und die Adressen des Panel-Servers; Instanz-Adressen werden 30 Tage gespeichert und gelten auch direkt nach einem Panel-Neustart.
+- „Nie sperren“ ohne Obergrenze; Netze, die einen privaten/reservierten Bereich berühren, und Netze größer als /16 bzw. /32 erscheinen nie.
+- Auf eine Instanz begrenzte Sperren stehen nur auf Listen dieser Instanz.
+- Historie je Tag: höchster Score (auch zwischen zwei Speicherungen abgeklungene Spitzen) und IDS-Sperren pro Adresse und Instanz-Bereich.
+- Forschungsscanner: Art der Erkennung (bestätigt/vermutet/keiner/fehlgeschlagen), vier parallele Prüfungen, ungeprüfte zuerst, fehlgeschlagene nach einer Stunde erneut; gilt auch für aktive Sperren.
+- Cache mit kanonischem Schlüssel, Export-Generation (jede Änderung an Sperren, Listen, Geräten, Einstellungen wirkt sofort), nur ein Aufbau je Liste gleichzeitig, Grenze 64 MiB, `ETag`/304.
+- Vorschau zeigt, wie viele Kandidaten warum ausgelassen wurden.
+- firewalld: Listenname im XML-Kommentar kann das Dokument nicht mehr ungültig machen.
+
+### Kampagnen und Massensperren
+
+- Kampagnen-Sperren, „Netz sperren“ und „Auf Firewall-Listen“ prüfen jede Adresse wie eine manuelle Sperre (eigene Adresse, „Nie sperren“, vertrauenswürdig, befristete Freigaben, DNS-Resolver, Instanzen/Panel, Netzgröße). Dauer 0 bis 365 Tage, auch bei manuellen Sperren (negative Werte abgelehnt).
+- Alles in einer Transaktion; die Antwort nennt Ausgelassenes mit Grund.
+- Aktionen gelten nur der angezeigten Gruppe (Mitglieder-Hash) – geänderte Gruppen müssen neu bestätigt werden (409). Hinweis in der Oberfläche, dass Kampagnen Heuristiken sind.
+
+### Angreifer-Historie
+
+- Schlägt das Schreiben fehl, gehen keine Zähler verloren: Die Änderungen werden beim nächsten Mal genau einmal nachgetragen.
+- Der IDS-Probebetrieb verschickt keine Bot-Challenges mehr.
+- Warnung, wenn die Angriffsregeln (Krawl) nicht geladen werden konnten.
+
+### Sicherung
+
+- Format-Version 3; Wiederherstellung prüft die Version (neuere werden abgelehnt) und **die ganze Datei vor dem ersten Schreibzugriff** mit denselben Regeln wie die Oberfläche. Ungültige Einträge → nichts übernommen, Liste der Gründe. `dry_run` prüft nur. Teilfehler beim Einspielen → HTTP 207 statt 200, alle Fehler gelistet.
+- Lässt sich beim Erstellen ein Bereich nicht lesen, bricht die Sicherung ab statt unvollständig zu sein.
+- Neu: `caddy-sentinel -backup-db <datei>` – konsistente Online-Kopie der ganzen Datenbank (VACUUM INTO, mit Integritätsprüfung) für die vollständige Wiederherstellung.
+
+### Panel und API
+
+- JSON-Anfragen: genau ein Wert, keine Daten danach, Größenprüfung auch bei Chunked-Bodys.
+- Request-Bodys müssen innerhalb von zwei Minuten ankommen (Schutz gegen langsam sendende Clients, ohne Long-Polls und Live-Ansichten zu begrenzen).
+- Passwortprüfung (Have I Been Pwned): Antworten werden streng geprüft – leere, abgeschnittene, übergroße oder falsch formatierte Antworten gelten als Fehler (mit „Fail closed“ wird das Passwort dann abgelehnt). Eigene Spiegel nur per https (http nur im eigenen Netz), keine Weiterleitung auf http, derselbe Schutz vor Metadaten-Zielen auch hinter einem Proxy. Lokale Hash-Dateien werden beim Speichern auf Format und Sortierung geprüft.
+- Monitore: abgebrochene Antworten sind kein „OK“; ein Schlüsselwort hinter der Lesegrenze (1 MiB) wird als solches gemeldet.
+- Caddyfile-Arbeitsbereich: symbolische Links können nicht aus dem Konfigurationsverzeichnis führen (Lesen und Schreiben); mehrere Dateien werden erst alle vorbereitet und dann umbenannt – ein Fehler lässt alle unverändert.
+
+### Entwicklung
+
+- `go.sum` für alle Module eingecheckt; CI prüft `go mod verify` und dass `go.mod`/`go.sum` aufgeräumt sind, Panel-Tests laufen mit `-race`, Go-Version aus `go.mod`, `govulncheck` in fester Version.
+- Regressionstests für alle umgesetzten Befunde (`sentinel/failsafe_test.go`, `panel/internal/core/audit151_test.go`, u. a.).
+
+## v1.5.0
+
+### Neu: Angreifer-Historie, Firewall-Listen, Angriffsregeln, Kampagnen
+
+Alles läuft im Panel und ohne neue Abhängigkeiten; nach außen gehen nur die DNS-Abfragen auf dem IP-Steckbrief und die optionale Online-Kennwortprüfung, beide abschaltbar. Handbuch Kapitel 6.8 bis 6.11 und 10.10.
+
+- **Firewall-Listen** (*Schutz › Firewall-Listen*):
+  - Sentinel stellt seine Angreifer als Sperrlisten bereit, die Firewalls selbst abholen. Jede Liste hat eigene Filter (Score, Zeitraum, Sperren, IPv4/IPv6 mit /64-Zusammenfassung, Höchstzahl, Instanzen, erlaubte Abrufer) und einen eigenen Token (in der URL, als Bearer-Token oder als Basic-Auth-Passwort).
+  - Formate: txt, cidr, csv, json, CrowdSec, nftables (Tabelle oder nur Sets), ipset, firewalld, MikroTik, Windows-Firewall (PowerShell), Check Point IoC und nginx.
+  - Anleitungen mit fertigen Befehlen für nftables, iptables/ipset, ufw, firewalld, CrowdSec, Palo Alto, FortiGate, Check Point, Cisco Secure Firewall, Sophos, Juniper SRX, OPNsense, pfSense/pfBlockerNG, MikroTik, Windows, nginx, HAProxy, pf und andere Sentinel-Installationen. Dazu eine Vorschau und die Anzeige des letzten Abrufs.
+  - Nie auf einer Liste: öffentliche DNS-Resolver, „Nie sperren“, vertrauenswürdige Netze, Caddy-Instanzen, freigegebene Geräte, Adressen mit „nie sperren“. Private Bereiche und Forschungsscanner nur auf ausdrücklichen Wunsch.
+- **Angreifer-Historie** (*Schutz › Angreifer*):
+  - Jede auffällige Adresse bleibt mit höchstem Score, Angriffen, Pfaden, Land, AS und rDNS erhalten (Standard 90 Tage).
+  - „Lage & Neu“ zeigt erstmals gesehene Angriffsarten, Länder, Netze und Scan-Skripte sowie eine Heatmap der Angriffe je Wochentag und Stunde.
+  - In der Liste gibt es pro Adresse „immer sperren“ und „nie sperren“ für die Firewall-Listen.
+- **Kampagnen:** Adressen mit demselben Angriff, denselben Pfaden, demselben User-Agent, Netz oder Netzbetreiber erscheinen als eine Gruppe. Mit einem Klick lässt sich die Gruppe in Caddy sperren, ihr Netz sperren oder alles auf die Firewall-Listen setzen.
+- **Angriffsregeln:** rund 3.100 Regeln aus Krawl (MIT) benennen CVE-Exploits, Webshells, Injection, Traversal und die Suche nach `.env`, `.git` oder Zugangsdaten.
+  - Fehlgeschlagene oder blockierte Versuche geben dem IDS Punkte (neue Signale „Exploit-Versuch“, Gewicht 40, und „Suche nach sensiblen Dateien“, Gewicht 15).
+  - Vom Backend normal beantwortete Pfade werden nur benannt.
+  - Konverter: `tools/krawlconv`.
+- **Forschungsscanner** (Censys, Shodan, Shadowserver …) werden per Reverse-DNS mit Gegenprobe oder am Netzbetreiber erkannt und stehen nicht auf den Firewall-Listen, solange sie nur scannen.
+- **IP-Steckbrief:**
+  - Angreifer-Historie mit erkannten Angriffen (Beschreibung, CVE, MITRE ATT&CK).
+  - DNS-Abfragen: Netzblock und AS (Team Cymru), Abuse-Kontakt (Abusix), DroneBL, Spamhaus ZEN. Ein eigener DNS-Server ist einstellbar.
+  - „Melden …“ bereitet eine Missbrauchsmeldung als E-Mail vor.
+- **Passwortregeln** (*Einstellungen › Passwortregeln*) für alle in Sentinel gesetzten Passwörter:
+  - rund 260.000 häufige Passwörter eingebaut (SecLists, MIT, offline)
+  - eigene Sperrwörter, kein Benutzername
+  - optional Have I Been Pwned per k-Anonymität, über einen eigenen Spiegel oder gegen eine lokale Hash-Datei
+- **Lücken in Diagrammen:** Übersicht und Schutzmaßnahmen markieren Zeiträume, in denen sich keine Caddy-Instanz gemeldet hat.
+- **JSON-Logs:** `SENTINEL_LOG_FORMAT=json` bzw. `-log-format json` für Loki, Graylog, Elasticsearch.
+- Die öffentlichen DNS-Resolver sperrt das IDS nie automatisch.
+
+### Wichtig beim Update
+
+- Die Historie beginnt mit dem Update. „Neu diese Woche“ zeigt in der ersten Woche alles als neu.
+- Durch die Angriffsregeln sammeln Scanner schneller Punkte. Wer eigene Anwendungen mit Pfaden wie `/actuator/…` oder `/server-status` betreibt, die mit 4xx antworten, kann die Gewichte „Exploit-Versuch“ und „Suche nach sensiblen Dateien“ in der Policy senken. Der Testmodus des IDS zeigt vorab, wer gesperrt würde.
+- Die Passwortregeln gelten sofort für neu gesetzte Passwörter: Häufige Passwörter werden abgelehnt. Bestehende Passwörter bleiben gültig.
+
+## v1.4.0
+
+### Neu: Geräte-Freigabe
+
+Sites lassen sich jetzt auf bekannte Endgeräte beschränken, ohne feste IP-Adressen zu pflegen (Handbuch Kapitel 7.15).
+
+- **Client `sentinel-device`** für Windows (amd64, arm64) und Linux (amd64, arm64) als eigene Release-Dateien
+  (`sentinel-device-vX.Y.Z-<os>-<arch>[.exe]`). `install` richtet ihn als Windows-Dienst „Caddy Sentinel Device“
+  bzw. als gehärteten systemd-Dienst ein. Es gibt keine Rückfragen und feste Exit-Codes, damit er sich per
+  Softwareverteilung (z. B. Empirum) ausrollen lässt. Der Client meldet sich je Site getrennt über IPv4 und IPv6
+  bei `https://<site>/.sentinel/device`, ohne Proxy, und meldet sich bei Adresswechseln sofort neu. Befehle:
+  `status`, `once` und `uninstall`. Anleitung: `client/README.md`.
+- **Freigegeben wird die Absenderadresse**, so wie Caddy sie sieht, für eine einstellbare Zeit nach der letzten
+  Meldung (Vorgabe 5 Minuten). IPv6 wird als /64 freigegeben. Danach ist die Adresse von selbst wieder gesperrt.
+  Die meldende Caddy-Instanz lässt sofort durch, alle anderen nach dem nächsten Zustand (meist 1–2 s).
+  Agenten ohne Verbindung zum Panel verwerfen die Liste nach Ablauf der Gültigkeit.
+- **Pro Policy** (Reiter „Zugriff“): „nur Gerät“ (ersetzt die Anmeldung), „Gerät und Anmeldung“ oder „Gerät oder
+  Anmeldung“, optional nur für Geräte bestimmter Gruppen. Pfad-Regeln mit eigener Anmeldung verlangen sie
+  weiterhin. Der Testmodus der IP-Regeln gilt auch hier. Request-Fluss, Testanfrage und „Übertragen“ kennen
+  die neue Stufe.
+- **Geräte verwalten** unter *Site-Login & Konten › Geräte*:
+  - Geräte mit Token anlegen. Das Panel zeigt das Token einmal an, zusammen mit fertigen Installationsbefehlen.
+  - Alternativ einen gemeinsamen Registrierungsschlüssel ausgeben. Neue Geräte warten dann auf Freigabe;
+    Übersicht und Benachrichtigungen melden sie.
+  - Geräte sperren, freigeben, umbenennen, Token erneuern und entfernen.
+  - Die Liste zeigt Adressen, Client-Version und den Zeitpunkt der letzten Meldung. Teilen sich mehrere Geräte
+    oder Clients eine Adresse (NAT), zeigt sie einen Hinweis.
+  - Neue Adressen erscheinen im Anmeldeprotokoll.
+- Schutz:
+  - Tokens werden nur als Hash gespeichert.
+  - Fehlversuche sind je Adresse (IPv6: /64) begrenzt, Selbstregistrierungen ebenso. Höchstens 200 Geräte
+    können gleichzeitig warten.
+  - Gesperrte Adressen können sich nicht melden.
+  - Meldet sich ein Gerät gleichzeitig von vielen Adressen, entsteht ein Ereignis (das Token könnte kopiert
+    worden sein).
+- Sicherung und Wiederherstellung enthalten Geräte und Einstellungen.
+
+### Wichtig beim Update
+
+- Panel und Caddy-Modul gemeinsam aktualisieren: Ein älteres Modul kennt den Gerätemodus nicht und würde eine
+  Policy im Gerätemodus ohne Geräteprüfung durchlassen. Die Geräte-Freigabe erst einschalten, wenn alle
+  Caddy-Instanzen auf v1.4.0 sind. Solange eine verbundene Instanz ein älteres Modul hat, warnt die Übersicht
+  kritisch.
+- Spiegel des Release-Downloads müssen die neuen Dateien `sentinel-device-*` mit ausliefern (sie stehen auch in
+  `SHA256SUMS`).
+
 ## v1.3.0
 
 Sicherheitsrelease nach einem vollständigen Audit (Modul, Panel, Anmeldung, Oberfläche, Betrieb): 51 Funde,

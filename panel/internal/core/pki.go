@@ -85,6 +85,14 @@ type IssuedCert struct {
 	KeyType      string   `json:"key_type"`
 	RevokedAt    int64    `json:"revoked_at,omitempty"`
 	RevokeReason string   `json:"revoke_reason,omitempty"`
+	RevokeCode   int      `json:"revoke_code,omitempty"`
+	RevokedBy    string   `json:"revoked_by,omitempty"`
+	RevokeNote   string   `json:"revoke_note,omitempty"`
+	RevokedVia   string   `json:"revoked_via,omitempty"` // acme | sentinel
+	AKI          string   `json:"aki,omitempty"`
+	// revocation information in the certificate: norevavail | crl | ocsp | crl+ocsp | ""
+	RevInfo string   `json:"rev_info,omitempty"`
+	CRLURLs []string `json:"crl_urls,omitempty"`
 
 	der []byte
 }
@@ -104,6 +112,7 @@ type PKIAuthority struct {
 	DBError              string            `json:"db_error,omitempty"`
 	Stats                map[string]int    `json:"stats"`
 	Errors               []string          `json:"errors,omitempty"`
+	Revocation           *RevocationInfo   `json:"revocation,omitempty"`
 
 	issued []IssuedCert
 }
@@ -284,6 +293,7 @@ func (e *Engine) loadPKI(ctx context.Context, admin *caddyx.Admin, root string) 
 		return nil, fmt.Errorf("%s nicht lesbar: %v", authDir, err)
 	}
 	cfg := e.caddyPKIConfig(ctx, admin)
+	modErr := revModuleCheck(ctx, admin)
 
 	var out []*PKIAuthority
 	for _, ent := range ents {
@@ -316,6 +326,8 @@ func (e *Engine) loadPKI(ctx context.Context, admin *caddyx.Admin, root string) 
 			a.Errors = append(a.Errors, "Intermediate: "+err.Error())
 		}
 		e.pkiLive(ctx, admin, a)
+		a.Revocation = revStatus(ctx, admin, a.ID, modErr)
+		revs := a.Revocation.bySerial()
 
 		// collect intermediates seen anywhere
 		inters := map[string]*x509.Certificate{}
@@ -369,6 +381,14 @@ func (e *Engine) loadPKI(ctx context.Context, admin *caddyx.Admin, root string) 
 				continue
 			}
 			aki := hex.EncodeToString(c.AuthorityKeyId)
+			ic.AKI = aki
+			ic.RevInfo, ic.CRLURLs = revInfoOf(c), c.CRLDistributionPoints
+			if rv, ok := revs[normSerial(ic.Serial)]; ok && (rv.Issuer == "" || rv.Issuer == aki) && ic.Status != "revoked" {
+				ic.Status, ic.RevokedAt, ic.RevokeCode, ic.RevokeReason = "revoked", rv.RevokedAt, rv.Reason, revocationReason(rv.Reason)
+				ic.RevokedBy, ic.RevokeNote, ic.RevokedVia = rv.By, rv.Note, "sentinel"
+			} else if ic.Status == "revoked" && ic.RevokedVia == "" {
+				ic.RevokedVia = "acme"
+			}
 			if pi, ok := bySKI[aki]; ok {
 				pi.Issued++
 				ic.Intermediate, ic.SignedBy = pi.Fingerprint, pi.Subject

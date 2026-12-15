@@ -66,6 +66,10 @@ in der [README](../README.md).
   - [6.5 Testmodus der Bedrohungserkennung](#65-testmodus-der-bedrohungserkennung)
   - [6.6 Typische Anpassungen](#66-typische-anpassungen)
   - [6.7 Anpassungen pro Policy](#67-anpassungen-pro-policy)
+  - [6.8 Angriffe benennen (Angriffsregeln)](#68-angriffe-benennen-angriffsregeln)
+  - [6.9 Angreifer-Historie, „Neu diese Woche“ und Kampagnen](#69-angreifer-historie-neu-diese-woche-und-kampagnen)
+  - [6.10 Firewall-Listen](#610-firewall-listen)
+  - [6.11 IP-Steckbrief: Netz, Listen und Melden](#611-ip-steckbrief-netz-listen-und-melden)
 - [7. Anmeldung und Zugriff](#7-anmeldung-und-zugriff)
   - [7.1 So funktioniert der Site-Login](#71-so-funktioniert-der-site-login)
   - [7.2 Anmeldemethoden einrichten](#72-anmeldemethoden-einrichten)
@@ -81,6 +85,8 @@ in der [README](../README.md).
   - [7.12 Anmeldung am Panel](#712-anmeldung-am-panel)
   - [7.13 API-Tokens für das Panel](#713-api-tokens-für-das-panel)
   - [7.14 Sentinel als OIDC-Server für Anwendungen](#714-sentinel-als-oidc-server-für-anwendungen)
+  - [7.15 Geräte-Freigabe (Client auf den Endgeräten)](#715-geräte-freigabe-client-auf-den-endgeräten)
+  - [7.16 Ohne Passwort per E-Mail anmelden (Magic Link)](#716-ohne-passwort-per-e-mail-anmelden-magic-link)
 - [8. Caddyfile, Sites und Zertifikate](#8-caddyfile-sites-und-zertifikate)
   - [8.1 Der Caddyfile-Editor](#81-der-caddyfile-editor)
   - [8.2 Änderungen übernehmen](#82-änderungen-übernehmen)
@@ -90,6 +96,8 @@ in der [README](../README.md).
   - [8.6 Neue Site mit dem Assistenten](#86-neue-site-mit-dem-assistenten)
   - [8.7 Zertifikate](#87-zertifikate)
   - [8.8 Interne CA](#88-interne-ca)
+    - [8.8.1 Sperrinformationen: RFC 9608, CRL und OCSP](#881-sperrinformationen-rfc-9608-crl-und-ocsp)
+  - [8.9 TLS & Verschlüsselung (Post-Quanten, ML-KEM)](#89-tls--verschlüsselung-post-quanten-ml-kem)
 - [9. Mehrere Caddy-Server](#9-mehrere-caddy-server)
   - [9.1 Grundprinzip](#91-grundprinzip)
   - [9.2 Die Seite „Caddy-Instanzen“](#92-die-seite-caddy-instanzen)
@@ -108,6 +116,7 @@ in der [README](../README.md).
   - [10.7 Sicherung](#107-sicherung)
   - [10.8 Konto & Sicherheit, API-Tokens](#108-konto--sicherheit-api-tokens)
   - [10.9 Über & Lizenzen](#109-über--lizenzen)
+  - [10.10 Passwortregeln](#1010-passwortregeln)
 - [11. Betrieb](#11-betrieb)
   - [11.1 Benachrichtigungen einrichten](#111-benachrichtigungen-einrichten)
   - [11.2 Wochenbericht](#112-wochenbericht)
@@ -169,14 +178,17 @@ Die genaue Reihenfolge der Prüfungen steht in Kapitel 5.
 
 Der Agent arbeitet mit dem zuletzt bekannten Zustand weiter. Diesen speichert er in einer Cache-Datei im
 Caddy-Datenverzeichnis (`sentinel-state.json`), er gilt also auch nach einem Neustart von Caddy. Nur wenn gar kein
-Zustand vorliegt (erster Start ohne Panel), lässt der Agent alle Anfragen durch. Mit der globalen Option
-`fail_closed` antwortet er stattdessen mit 503. Für Site-Logins braucht der Agent das Panel nur beim Anmelden;
-bestehende Sitzungen prüft er selbst.
+Zustand vorliegt (erster Start ohne Panel und ohne Cache), antwortet der Agent seit v1.5.1 mit 503 – nur
+ACME-Prüfungen für Zertifikate kommen durch. Die alte Arbeitsweise (ungeprüft durchlassen) gibt es nur noch
+ausdrücklich mit `fail_open`. Mit `max_state_age` lässt sich zusätzlich festlegen, wie lange ein Stand ohne Kontakt
+zum Panel gelten darf (Kapitel 9.7). Für Site-Logins braucht der Agent das Panel nur beim Anmelden; bestehende
+Sitzungen prüft er selbst.
 
 ### 1.3 Rollen
 
 Das Panel kennt vier Rollen: **Administrator** (alles), **Bearbeiter** (Caddyfile, Policies, Regelsätze, Feeds,
-Monitore, Sperren), **Support** (alles sehen, Sperren setzen und aufheben) und **Leser** (nur lesen). Die
+Monitore, Sperren, Firewall-Listen-Markierungen und Kampagnen-Aktionen), **Support** (alles sehen, einzelne Sperren
+setzen und aufheben) und **Leser** (nur lesen). Die
 vollständige Übersicht steht in Kapitel 12.
 
 ## 2. Nach der Installation
@@ -307,6 +319,7 @@ Die Seitenleiste enthält folgende Einträge in dieser Reihenfolge. Die Adresse 
 | „Schutz“ | „Sicherheit“ | `#/security` | Kapitel 4.7 |
 | „Schutz“ | „Site-Login & Konten“ | `#/access` | Kapitel 7 |
 | „Schutz“ | „Threat-Feeds“ | `#/feeds` | Kapitel 5 |
+| „Schutz“ | „TLS & Verschlüsselung“ | `#/tls` | Kapitel 8.9 |
 | „Schutz“ | „WAF-Tester“ | `#/waf` | Kapitel 5 |
 | – | „Einstellungen“ | `#/settings` | Kapitel 10 |
 
@@ -412,6 +425,9 @@ Oben auf der „Übersicht“ sammelt der Kasten **„Was Aufmerksamkeit braucht
 | Zertifikat abgelaufen | Kritisch | „Zertifikate“ |
 | Zertifikat läuft in N Tagen ab (Warnschwelle aus den Einstellungen, Standard 14 Tage) | Problem | „Zertifikate“ |
 | Backend … fällt aus (Caddy meldet fehlgeschlagene Verbindungen) | Problem | „Sites“ |
+| „Post-Quanten-Schlüsselaustausch abgeschaltet: …“ (Caddyfile legt `curves` ohne `x25519mlkem768` fest) | Warnung | „TLS & Verschlüsselung“ |
+| „Zertifikat des Backends wird nicht geprüft: …“ (`tls_insecure_skip_verify`) | Warnung | „TLS & Verschlüsselung“ |
+| „Backend-Verbindung ohne Post-Quanten-Schlüsselaustausch: …“ (`tls_curves` ohne ML-KEM) | Hinweis | „TLS & Verschlüsselung“ |
 | „Nicht erreichbar: …“ (Monitor gestört) | Problem | „Verfügbarkeit“ |
 | Testmodus in „…“ mit Angabe der betroffenen Regeln und der Zahl der Anfragen, die in 24 Stunden aufgehalten worden wären | Hinweis | Policy |
 | Anstieg einer Fehlerursache in der letzten Stunde | je nach Alarm | „Fehleranalyse“ |
@@ -498,7 +514,7 @@ Von oben nach unten:
 | „Datenvolumen“ | übertragene Bytes |
 | „Aktive Sperren“ | derzeit gesperrte IPs und Netze, dazu „N IPs beobachtet“ (von der Bedrohungserkennung verfolgte Adressen); unabhängig vom Zeitraum |
 
-5. **„Traffic“**: gestapeltes Diagramm der Antworten nach 2xx, 3xx, 4xx und 5xx. Ein Klick auf einen Eintrag der Legende blendet die Reihe aus oder ein (gilt für alle Diagramme mit Legende).
+5. **„Traffic“**: gestapeltes Diagramm der Antworten nach 2xx, 3xx, 4xx und 5xx. Ein Klick auf einen Eintrag der Legende blendet die Reihe aus oder ein (gilt für alle Diagramme mit Legende). Grau hinterlegte Abschnitte (in „Traffic“ und „Schutzmaßnahmen“) sind Lücken: Drei Minuten oder länger hat sich keine Caddy-Instanz gemeldet (bei gewählter Instanz: diese nicht). Eine Delle dort ist also kein ruhiger Zeitraum. Aufgezeichnet wird das ab v1.5.0.
 6. **„Schutzmaßnahmen“**: Balkendiagramm der blockierten Requests und darunter alle Sentinel-Eingriffe des Zeitraums nach Art mit Anzahl. In der Tabelle stehen auch Aktionen, nach denen der Request ausgeliefert wurde (z. B. „WAF erkannt“, „Angemeldet“, „Weitergeleitet“, „Test: …“); welche Aktionen blockieren, zeigt Anhang A.
 7. **„Antwortzeit“**: Durchschnitt und p95 über die Zeit.
 8. **„Latenzverteilung“**: Histogramm der Antwortzeiten (Obergrenzen in Millisekunden, letzte Säule „mehr“) mit p50, p95, p99 und Maximum.
@@ -1859,6 +1875,8 @@ Unter *Einstellungen › Netz & Vertrauen* stehen außerdem:
 | challenge | „Challenge ausgeliefert“ | 1 | Bot-Challenge ausgeliefert |
 | bot_fake | „Gefälschter Suchmaschinen-Bot“ | 40 | angebliche Suchmaschine, Reverse-DNS passt nicht |
 | bot | „Crawler gesperrt/gebremst“ | 0 | KI- oder SEO-Crawler gesperrt oder gebremst |
+| web_exploit | „Exploit-Versuch (Angriffsregel …)“ | 40 | fehlgeschlagener oder blockierter Exploit-/Angriffsversuch laut Angriffsregeln (Kapitel 6.8) |
+| web_probe | „Suche nach sensiblen Dateien (Angriffsregel)“ | 15 | fehlgeschlagene Suche nach `.env`, `.git`, Zugangsdaten, Backups (Kapitel 6.8) |
 
 Keine Punkte geben: Wartungsseite, Weiterleitungen, Aufrufe ohne Anmeldung (Weiterleitung zur Anmeldeseite), erfolgreiche Anmeldungen, angemeldete Benutzer ohne Berechtigung, Feed-Markierungen und Test-Treffer.
 
@@ -1902,7 +1920,7 @@ Bei IPv6 sperrt das IDS das ganze Netz des Clients, Standard /64 (Einstellung �
 
 ### 6.5 Testmodus der Bedrohungserkennung
 
-Mit „Testmodus (nur melden, nicht sperren)“ bewertet Sentinel weiter, sperrt aber nicht. Erreicht eine IP die Schwelle, entsteht das Ereignis „Testmodus: <IP> würde gesperrt (…)“ mit Score und Grund, und eine Benachrichtigung wird verschickt. Die Challenge-Liste bleibt aktiv.
+Mit „Testmodus (nur melden, nicht sperren)“ bewertet Sentinel weiter, sperrt aber nicht. Erreicht eine IP die Schwelle, entsteht das Ereignis „Testmodus: <IP> würde gesperrt (…)“ mit Score und Grund, und eine Benachrichtigung wird verschickt. Seit v1.5.1 wirkt der Testmodus nirgends: Es gibt keine Bot-Challenges, und was in dieser Zeit gesammelt wird, steht zwar in der Angreifer-Historie, aber nie auf den Firewall-Listen (6.10).
 
 So führst du die automatischen Sperren ein:
 
@@ -1940,6 +1958,181 @@ Der Score einer IP ist global: Punkte aus allen Policies addieren sich. Die Poli
 
 **Tipp:** Für eine API mit vielen legitimen 404 setzt du das Gewicht „404“ der Policy auf 0, statt die Erkennung ganz abzuschalten.
 
+### 6.8 Angriffe benennen (Angriffsregeln)
+
+Sentinel vergleicht jede gemeldete Anfrage mit rund 3.100 Angriffsregeln aus dem Projekt [Krawl](https://github.com/BlessedRebuS/Krawl) (MIT-Lizenz). Die Regeln erkennen:
+
+- Exploits für bekannte Sicherheitslücken, mit CVE-Nummer (Router, Kameras, CMS, Unternehmenssoftware)
+- Webshells, Injection- und Traversal-Versuche, Deserialisierung
+- die Suche nach sensiblen Dateien (`.env`, `.git`, Cloud-Zugangsdaten, Backups, Statusseiten)
+- typische Scanner-Kennungen
+
+Geprüft werden Pfad, Query-String, Methode und User-Agent. Inhalte von Anfragen (Body) und andere Header sieht das Panel nicht. Die Prüfung läuft im Panel; Caddy wird dadurch nicht langsamer.
+
+Was ein Treffer bewirkt:
+
+- Die Anfrage zeigt den Angriff im Anfrageprotokoll und auf dem IP-Steckbrief (Kategorie, CVE, Beschreibung, MITRE-ATT&CK-Technik).
+- Ein **fehlgeschlagener oder blockierter** Versuch (Status ab 400 oder Eingriff von Sentinel) gibt dem IDS Punkte: „Exploit-Versuch“ (`web_exploit`, Gewicht 40) bzw. „Suche nach sensiblen Dateien“ (`web_probe`, Gewicht 15), je IP und Pfad höchstens einmal in 10 Minuten.
+- Beantwortet die Anwendung den Pfad normal (2xx/3xx), wird er nur benannt. Die Regeln stammen aus einem Honeypot, und eine echte Anwendung kann einen Pfad wie `/auth/change` tatsächlich haben.
+- Regeln für normale Vorgänge (z. B. „Login-Versuch“) benennen nur und geben nie Punkte.
+
+Ein- und ausschalten lässt sich das unter *Schutz › Angreifer › Einstellungen* („Angriffe benennen“). Die Gewichte stehen wie alle Signale unter *Einstellungen › Bedrohungserkennung* und pro Policy.
+
+### 6.9 Angreifer-Historie, „Neu diese Woche“ und Kampagnen
+
+Scores verfallen nach Minuten, Sperren nach Stunden. Die **Angreifer-Historie** (*Schutz › Angreifer*) merkt sich dagegen jede auffällige Adresse, solange es die Aufbewahrung erlaubt (Standard 90 Tage nach der letzten Sichtung). Gespeichert werden:
+
+- der höchste erreichte Score (insgesamt und je Tag – die Firewall-Listen werten nur die Tage ihres Zeitraums aus)
+- erste und letzte Sichtung
+- Anzahl der verdächtigen Anfragen
+- Signale und erkannte Angriffe
+- die untersuchten Pfade
+- Land und Netzbetreiber
+- Reverse-DNS
+- die Zahl der Sperren
+
+Aufgenommen wird eine Adresse ab dem „Mindest-Score“ (Standard 20) und immer bei einer Sperre, einem Honeypot- oder einem Exploit-Treffer. Die Historie wird alle 20 Sekunden geschrieben; schlägt das fehl (z. B. Platte voll), behält das Panel die Änderungen und schreibt sie beim nächsten Mal genau einmal nach (bis 100.000 Einträge). IP-Adressen sind auch bei Angreifern personenbezogene Daten; wähle eine Aufbewahrung, die du begründen kannst.
+
+**Lage & Neu**
+
+- Aktive und neue Angreifer der letzten sieben Tage, mit Vergleich zur Vorwoche
+- Was zum ersten Mal auftaucht: Angriffsarten, Länder, Netzbetreiber, Pfadmuster (Scan-Skripte)
+- Die neuen Angreifer mit dem höchsten Score
+- Eine Heatmap der blockierten Anfragen je Wochentag und Stunde (letzte 28 Tage)
+
+Erstsichtungen werden ab dem Update auf v1.5.0 aufgezeichnet. In der ersten Woche gilt deshalb alles als „neu“; die Seite weist darauf hin.
+
+**Angreifer**
+
+Die Liste ist durchsuchbar nach IP, Land, Netzbetreiber, Regel und rDNS. Sie lässt sich nach Zeitraum, Score und „immer/nie sperren“ filtern. Mit „Firewall …“ setzt du eine Adresse für die Firewall-Listen auf „immer sperren“ oder „nie sperren“ (Rolle Bearbeiter oder Administrator; „immer sperren“ prüft dieselben Schutzregeln wie eine manuelle Sperre).
+
+**Kampagnen**
+
+Kampagnen fassen Adressen zusammen, die zusammengehören:
+
+- dieselbe Angriffsart; mehrere Angriffsarten mit genau denselben Adressen werden zu einer Kampagne
+- dieselbe Folge von Pfaden (ein Scan-Skript)
+- derselbe User-Agent
+- dasselbe /24- bzw. /48-Netz
+- derselbe Netzbetreiber (ab drei Adressen)
+
+Kampagnen sind eine **Heuristik**: Ein gemeinsamer Browser-User-Agent oder ein großer Hosting-Anbieter macht unabhängige Clients noch nicht zu einem Botnetz. Vor einer Aktion die Adressen ansehen.
+
+Je Gruppe gibt es drei Aktionen (Rolle Bearbeiter oder Administrator):
+
+- „Alle sperren“: in Caddy, mit wählbarer Dauer (bis 365 Tage)
+- „Netz sperren“: nur bei Netzblöcken
+- „Auf Firewall-Listen“: alle Adressen der Gruppe auf „immer sperren“
+
+Für jede Adresse gelten dieselben Prüfungen wie bei einer manuellen Sperre: nie die eigene Adresse, „Nie sperren“, vertrauenswürdige Netze, befristete Freigaben, öffentliche DNS-Resolver und Adressen der Caddy-Instanzen und des Panels; Netze größer als /16 bzw. /32 nur als Administrator. Was ausgelassen wurde, meldet die Aktion mit Grund. Gespeichert wird alles in einer Transaktion – ganz oder gar nicht.
+
+Die Aktion gilt der Gruppe, **wie sie angezeigt wurde**: Hat sich die Mitgliederliste seitdem geändert (neue Adressen, andere Zuordnung), lehnt das Panel ab (409) und die Seite muss neu geladen werden.
+
+Jede Aktion erzeugt ein Ereignis und eine Benachrichtigung, keine Flut von Einzelmeldungen.
+
+**Forschungsscanner**
+
+Censys, Shodan, Shadowserver, BinaryEdge und ähnliche Dienste scannen das ganze Internet. Sentinel erkennt sie auf zwei Wegen:
+
+- am Reverse-DNS der Adresse, mit Gegenprobe: der Name muss wieder auf die Adresse zeigen
+- am Netzbetreiber laut GeoIP-Datenbank
+
+Ein User-Agent allein reicht nicht, weil ihn jeder fälschen kann. In Caddy werden solche Scanner normal behandelt. Auf Firewall-Listen stehen sie nur, wenn sie mehr als gescannt haben (Honeypot, Exploit, WAF-Block) oder die Liste es ausdrücklich will. Die Prüfung läuft im Hintergrund (bis zu 240 Adressen pro Minute, vier parallel, ungeprüfte zuerst) über den unter „Abfragen“ eingestellten DNS-Server. Das Ergebnis hat eine Art: **bestätigt** (Reverse-DNS mit Gegenprobe), **vermutet** (nur der Name des Netzbetreibers passt – Anzeige „Scanner?“), **keiner** oder **fehlgeschlagen** (DNS-Fehler; nach einer Stunde erneut). Ein Netzbetreibername ist kein Beweis – deshalb die getrennte Anzeige.
+
+### 6.10 Firewall-Listen
+
+Sentinel stellt seine Angreifer als Sperrlisten bereit, die Firewalls selbst abholen. Die Firewall sperrt die Adresse dann für alle Dienste (SSH, Mail, VPN …), nicht nur für die Websites. Eingerichtet wird das unter *Schutz › Firewall-Listen*; nur Administratoren dürfen das.
+
+**Liste anlegen.** Jede Liste hat einen Namen, eigene Filter und einen eigenen Token:
+
+| Feld | Bedeutung | Standard |
+|---|---|---|
+| Mindest-Score | höchster Score, den eine Adresse **innerhalb des Zeitraums** erreicht hat | 100 |
+| Zeitraum der Belege | nur Belege (Score-Spitzen, Sperren) aus diesen Tagen zählen; angreifende Adressen wechseln oft den Besitzer | 14 |
+| Höchstzahl | die höchsten Scores zuerst (Grenzen der Firewall beachten) | 50.000 |
+| IPv6-Präfix | IPv6 wird als Netz dieser Länge gelistet | /64 |
+| Aktuell gesperrte Adressen aufnehmen | auch manuelle Sperren und Kampagnen-Sperren; zählt außerdem IDS-Sperren im Zeitraum mit | an |
+| Erst nach der Scanner-Prüfung aufnehmen | neue Adressen warten auf die Prüfung aus 6.9 (meist unter einer Minute); wer angegriffen hat (Honeypot, Exploit, WAF-Block), kommt sofort | an |
+| IPv4 / IPv6 | welche Adressfamilien | beide |
+| Forschungsscanner aufnehmen | siehe 6.9 | aus |
+| Private und reservierte Bereiche aufnehmen | nur für interne Firewalls | aus |
+| Belege dieser Caddy-Instanzen | siehe „Welche Belege zählen“ | Panel-Instanz und mehrfach bestätigte Belege |
+| Abruf nur von | Adressen der Firewalls, die die Liste holen | von überall |
+| CrowdSec-Dauer | Dauer der Entscheidungen im CrowdSec-Format | 24h |
+
+Der Token (`sbl_…`) wird nur beim Anlegen und beim Erneuern angezeigt. Gespeichert ist nur seine Prüfsumme. Er erlaubt nichts außer dem Abruf dieser Liste.
+
+**Abruf.** `https://<panel>/feed/<token>/<format>`. Der Token kann auch als Bearer-Token oder als Basic-Auth-Passwort (Benutzername beliebig) an `https://<panel>/feed/<format>` gehen; FortiGate nutzt das. Per Parameter lassen sich Filter nur verschärfen: `min_score` (höher), `days` (weniger), `max` (weniger), `v4=0`, `v6=0`. Nach 20 falschen Tokens in 15 Minuten antwortet das Panel der Adresse mit 429. Ergebnisse werden höchstens eine Minute zwischengespeichert; jede Änderung an Sperren, „immer/nie sperren“, Vertrauens- und „Nie sperren“-Listen, Geräten oder der Liste selbst erzeugt sofort eine neue Fassung. Die Antwort trägt ein `ETag`; mit `If-None-Match` antwortet das Panel 304, wenn sich nichts geändert hat. **Kann das Panel die Schutzlisten nicht lesen** (Datenbankfehler), liefert es keine Liste, sondern 503 mit `Retry-After` – die Firewall behält ihre letzte Liste, statt eine ohne Schutzprüfung zu laden. Firewalls im LAN erreichen das Panel direkt; über Caddy veröffentlicht sollte die Policy des Panels den Pfad `/feed/` nicht hinter eine Anmeldung legen und „Abruf nur von“ gesetzt sein.
+
+**Formate**
+
+| Format | Inhalt | Für |
+|---|---|---|
+| `txt` | eine Adresse/ein Netz pro Zeile | Palo Alto (EDL), FortiGate (Threat Feed), Check Point (Network Feed), Cisco Secure Firewall (Security Intelligence), Sophos (Third-party threat feeds), Juniper SRX (Dynamic Address), OPNsense/pfSense (URL Table), pf, CrowdSec (`--format values`) |
+| `cidr` | jede Zeile mit Präfix | HAProxy, Skripte |
+| `csv` | ip, score, last_seen, country, asn, reason | Tabellen, SIEM |
+| `json` | mit Score, Zeit, Land, AS, Grund | eigene Skripte |
+| `crowdsec` | Entscheidungen für `cscli decisions import` | CrowdSec |
+| `nft` | vollständige Tabelle `inet caddy_sentinel` mit Sets und Drop-Regeln (input, forward), atomar ersetzbar | nftables |
+| `nftset` | leert und füllt vorhandene Sets (`table`, `set4`, `set6`) | eigenes nftables-Regelwerk |
+| `ipset` | Sets `caddy-sentinel4/6`, atomar per `swap` (`name=` für andere Namen) | iptables, ufw |
+| `firewalld` | IP-Set als XML, je Familie (`family=inet6`) | firewalld |
+| `mikrotik` | Address-Lists für IPv4 und IPv6 (`name=`); erst in `<name>-new`, die alte Liste wird nur nach vollständigem Import ersetzt | RouterOS |
+| `windows` | PowerShell-Skript, eigene Regelgruppe „Caddy Sentinel <Listen-ID>“; alte Regeln erst nach dem Anlegen aller neuen entfernt | Windows-Firewall |
+| `checkpoint` | IoC-CSV (Custom Intelligence Feed) | Check Point Threat Prevention |
+| `nginx` | `deny`-Zeilen | nginx |
+
+„Einrichten“ zeigt zu jedem System die Schritte mit fertigen Befehlen. Unterstützt werden:
+
+- Linux: nftables, iptables mit ipset, ufw, firewalld, CrowdSec
+- Enterprise-Firewalls: Palo Alto, FortiGate, Check Point, Cisco, Sophos, Juniper
+- Router und Homelab: OPNsense, pfSense/pfBlockerNG, MikroTik, Windows-Firewall
+- Server: nginx, HAProxy, pf
+- eine andere Caddy-Sentinel-Installation
+
+„Vorschau“ zeigt Anzahl und Zusammensetzung der Liste, die 50 Einträge mit dem höchsten Score und wie viele Kandidaten warum ausgelassen wurden (geschützt, privat/reserviert, zu großes Netz, Forschungsscanner, noch nicht geprüft, andere Instanz, über der Höchstzahl). Die Tabelle zeigt, wann, von wo und in welchem Format die Liste zuletzt abgerufen wurde.
+
+**Was nie auf einer Liste steht**
+
+- große öffentliche DNS-Resolver (1.1.1.1, 8.8.8.8, 9.9.9.9 und weitere, siehe *Angreifer › Einstellungen*); das IDS sperrt sie auch nicht automatisch
+- „Nie automatisch sperren“, vertrauenswürdige Netze und befristete Freigaben
+- die Adressen der Caddy-Instanzen und aktuell freigegebener Geräte (Kapitel 7.15)
+- Adressen mit „nie sperren“
+- private und reservierte Bereiche und Forschungsscanner, wenn die Liste sie nicht ausdrücklich will
+
+- Netze, die einen privaten oder reservierten Bereich auch nur berühren (nicht nur ihre erste Adresse), und Netze größer als /16 (IPv4) bzw. /32 (IPv6)
+
+Damit kann auch ein gefälschter Datensatz eines Agenten die Firewall nicht dazu bringen, DNS oder die eigenen Server abzuschneiden. Liegt eine geschützte Adresse in einem IPv6-/64, wird statt des Netzes nur die einzelne Adresse gelistet. Die Adressen der Caddy-Instanzen (Verbindungsadresse und alle gemeldeten Schnittstellen-Adressen) merkt sich das Panel 30 Tage – sie bleiben auch direkt nach einem Neustart des Panels geschützt, bevor sich die Agenten wieder gemeldet haben.
+
+**Welche Belege zählen (seit v1.5.1)**
+
+- **Nur der Zeitraum:** Eine Adresse kommt auf die Liste, wenn sie *im Zeitraum* den Mindest-Score erreicht hat oder (mit „gesperrte Adressen aufnehmen“) im Zeitraum vom IDS gesperrt wurde. Eine alte Spitze plus ein harmloser neuer Besuch reicht nicht mehr. Die Historie speichert dafür je Adresse und Tag die höchste Spitze – auch eine, die zwischen zwei Speicherungen schon wieder abgeklungen war.
+- **Kein Probebetrieb:** Belege, die das IDS im Probebetrieb (6.5) gesammelt hat, erscheinen in der Historie, aber nie auf Firewall-Listen. Der Probebetrieb verschickt auch keine Bot-Challenges mehr.
+- **Instanzen:** Ein Beleg zählt global, wenn er von der Panel-eigenen Instanz stammt oder mehrere Instanzen ihn bestätigen. Meldet nur *eine* entfernte Instanz eine Adresse (oder ist eine Sperre auf sie begrenzt), kommt sie nur auf Listen, die diese Instanz unter „Belege dieser Caddy-Instanzen“ nennen. Ein kompromittierter oder falsch eingestellter Außenposten kann so keine globalen Firewall-Sperren auslösen. **Panel ohne eigenes Caddy:** dann die vertrauenswürdigen Instanzen in jeder Liste eintragen.
+- **„Immer sperren“** gilt für alle Listen; setzen dürfen das nur Bearbeiter und Administratoren.
+- Historien aus der Zeit vor v1.5.1 werden beim Update einmalig dem Tag ihrer letzten Sichtung zugeordnet und fallen danach mit dem Zeitraum heraus.
+
+### 6.11 IP-Steckbrief: Netz, Listen und Melden
+
+Der IP-Steckbrief zeigt zusätzlich die Angreifer-Historie der Adresse mit den erkannten Angriffen und das Panel „Netz & Listen (DNS)“:
+
+| Abfrage | Zeigt | Standard |
+|---|---|---|
+| Team Cymru | angekündigter Netzblock, AS, Registry, Vergabedatum; dazu, wie viele weitere Angreifer aus dem Netzblock kamen | an |
+| Abusix | Abuse-Kontakt des Netzes | an |
+| DroneBL | Drohnen, offene Proxys, Botnetze, kompromittierte Router | an |
+| Spamhaus ZEN | SBL, XBL, PBL, DROP | aus |
+
+Alle Abfragen sind reine DNS-Anfragen. Sie laufen nur beim Öffnen eines Steckbriefs und werden einen Tag zwischengespeichert. Private Adressen werden nie abgefragt. Die Adresse geht dabei an den eingestellten DNS-Server und an den Betreiber der Liste.
+
+Unter *Angreifer › Einstellungen › Abfragen* lässt sich ein eigener DNS-Server eintragen, z. B. ein Unbound auf dem Panel-Server (`127.0.0.1`). Das hat drei Vorteile:
+
+- Es hält die Fragen privat.
+- Es reicht die 127.0.0.x-Antworten der Listen weiter, die Pi-hole und viele Router verwerfen.
+- Spamhaus verlangt es: Über öffentliche Resolver beantwortet Spamhaus keine Anfragen; die Anzeige lautet dann „abgelehnt – eigener Resolver nötig“.
+
+„Melden …“ bereitet eine Missbrauchsmeldung auf Englisch vor: Empfänger ist der Abuse-Kontakt, der Text enthält bis zu 25 auffällige Anfragen mit UTC-Zeitstempeln. „E-Mail öffnen“ startet dein Mailprogramm; Sentinel selbst verschickt nichts. Prüfe den Text vorher auf interne Hostnamen.
+
 ## 7. Anmeldung und Zugriff
 
 Caddy Sentinel kennt zwei voneinander getrennte Anmeldungen:
@@ -1952,7 +2145,7 @@ Caddy Sentinel kennt zwei voneinander getrennte Anmeldungen:
 | Sitzung | signiertes Cookie, Prüfung direkt in Caddy | Sitzung auf dem Panel |
 | Tokens | „Zugriffstokens“ `sst_…` für geschützte Sites | „API-Tokens“ `spt_…` für die Panel-API |
 
-Den Site-Login verwaltest du unter *Site-Login & Konten* (Menügruppe „Schutz“) mit den Reitern „Übersicht“, „Konten“, „Zugriffstokens“, „Anmeldeprotokoll“, „Self-Service“, „OAuth / OIDC“, „Verzeichnis (AD)“ und „OIDC-Server“ (Sentinel als Anmeldedienst für Anwendungen, Kapitel 7.14). Ob eine Site eine Anmeldung verlangt, legst du in der Policy im Reiter „Anmeldung“ fest. Die Panel-Anmeldung steuern *Einstellungen › Benutzer*, *Einstellungen › Konto & Sicherheit* und *Einstellungen › API-Tokens*.
+Den Site-Login verwaltest du unter *Site-Login & Konten* (Menügruppe „Schutz“) mit den Reitern „Übersicht“, „Konten“, „Zugriffstokens“, „Anmeldeprotokoll“, „Self-Service“, „OAuth / OIDC“, „Verzeichnis (AD)“, „OIDC-Server“ (Sentinel als Anmeldedienst für Anwendungen, Kapitel 7.14) und „Geräte“ (Freigabe für bekannte Endgeräte, Kapitel 7.15). Ob eine Site eine Anmeldung verlangt, legst du in der Policy im Reiter „Anmeldung“ fest. Die Panel-Anmeldung steuern *Einstellungen › Benutzer*, *Einstellungen › Konto & Sicherheit* und *Einstellungen › API-Tokens*.
 
 Einstellungen und Konten des Site-Logins darf nur ein Administrator ändern. Die anderen Rollen sehen die Übersicht, die Konten und das Anmeldeprotokoll nur lesend. Die Login-Einstellungen einer Policy darf dagegen jede Rolle mit Policy-Rechten ändern, also auch Bearbeiter (siehe Kapitel 12).
 
@@ -1965,7 +2158,7 @@ Einstellungen und Konten des Site-Logins darf nur ein Administrator ändern. Die
 Daraus folgt:
 
 - Ist das Panel nicht erreichbar, sind keine neuen Anmeldungen möglich („Der Anmeldedienst ist gerade nicht erreichbar. Bitte später erneut versuchen.“). Wer schon angemeldet ist, arbeitet weiter.
-- Hat Caddy noch nie einen Stand vom Panel erhalten (erster Start ohne Panel, keine Cache-Datei), lässt der Agent Anfragen ohne Anmeldung durch – mit der globalen Option `fail_closed` antwortet er stattdessen mit 503 (siehe Kapitel 1.2). Liegt ein Stand vor, fehlt aber das Signiergeheimnis, antwortet eine geschützte Site mit 503 („Anmeldung derzeit nicht möglich (keine Verbindung zum Sentinel-Panel).“).
+- Hat Caddy noch nie einen Stand vom Panel erhalten (erster Start ohne Panel, keine Cache-Datei), antwortet der Agent mit 503 (seit v1.5.1; das frühere Durchlassen nur mit `fail_open`, siehe Kapitel 1.2). Liegt ein Stand vor, fehlt aber das Signiergeheimnis, antwortet eine geschützte Site mit 503 („Anmeldung derzeit nicht möglich (keine Verbindung zum Sentinel-Panel).“).
 - Ein Administrator kann Sitzungen widerrufen, etwa über „Abmelden“, „Sperren“, einen Passwortwechsel oder das Ablaufdatum eines Kontos. Der Widerruf erreicht alle Caddy-Server innerhalb weniger Sekunden.
 - Die Sentinel-Cookies (`__sentinel_…`) und Zugriffstokens (`Authorization: Bearer sst_…`) entfernt Sentinel immer, bevor eine Anfrage ans Backend geht. Das gilt auch auf Pfaden ohne Anmeldung.
 
@@ -2313,7 +2506,7 @@ Ohne Sitzung kommt HTTP 401 mit `{"authenticated": false}`.
 
 ### 7.8 Passwort vergessen (Zugangskonten)
 
-Zugangskonten mit E-Mail-Adresse können ein vergessenes Passwort per E-Mail-Link zurücksetzen. AD-Konten setzt die IT im Active Directory zurück.
+Zugangskonten mit E-Mail-Adresse können ein vergessenes Passwort per E-Mail-Link zurücksetzen. AD-Konten setzt die IT im Active Directory zurück. Wie man sich ganz ohne Passwort per E-Mail anmeldet, steht in Kapitel 7.16.
 
 #### 7.8.1 Einrichten (Administrator)
 
@@ -2524,7 +2717,7 @@ Ein Token handelt im Namen seines Kontos. Es hat die niedrigere der beiden Rolle
 
 ### 7.14 Sentinel als OIDC-Server für Anwendungen
 
-Sentinel kann selbst Anmeldedienst (OpenID Provider) für Anwendungen sein, die OpenID Connect sprechen – etwa Grafana, Nextcloud, Gitea/Forgejo, Proxmox VE, Portainer, Jenkins oder Vaultwarden. Die Anwendung schickt ihre Benutzer zur Anmeldung an Sentinel und bekommt Name, E-Mail-Adresse und Gruppen zurück. Angemeldet wird mit denselben Konten wie beim Site-Login: Active Directory, Zugangskonten und – vermittelt – die eingerichteten OAuth-Anbieter. Zweiter Faktor (App oder Passkey), Sperren nach Fehlversuchen, „Überall abmelden“ und das Anmeldeprotokoll gelten auch hier.
+Sentinel kann selbst Anmeldedienst (OpenID Provider) für Anwendungen sein, die OpenID Connect sprechen – etwa Grafana, Nextcloud, Gitea/Forgejo, Proxmox VE, Portainer, Jenkins oder Vaultwarden. Die Anwendung schickt ihre Benutzer zur Anmeldung an Sentinel und bekommt Name, E-Mail-Adresse und Gruppen zurück. Angemeldet wird mit denselben Konten wie beim Site-Login: Active Directory, Zugangskonten und – vermittelt – die eingerichteten OAuth-Anbieter. Zweiter Faktor (App oder Passkey), Sperren nach Fehlversuchen, „Überall abmelden“ und das Anmeldeprotokoll gelten auch hier, ebenso die Anmeldung ohne Passwort per E-Mail (Kapitel 7.16), wenn sie eingeschaltet ist.
 
 Im Unterschied zum Site-Login (Kapitel 7.3), bei dem Sentinel vor der Anwendung steht und Benutzer-Header weiterreicht, kümmert sich hier die Anwendung selbst um Konten und Rechte; Sentinel bestätigt nur, wer sich anmeldet. Beides lässt sich kombinieren.
 
@@ -2581,7 +2774,124 @@ Im Unterschied zum Site-Login (Kapitel 7.3), bei dem Sentinel vor der Anwendung 
 - Unterstützt werden der Authorization-Code-Flow (mit PKCE) und Refresh-Tokens. Nicht unterstützt: Implicit Flow, `response_mode=form_post`, Client Credentials, SAML und LDAP-Proxy.
 - Vertrauenswürdige Quellen (*Einstellungen › Netz & Vertrauen*) kommen an der Anmelde-Adresse wie alle anderen zur Anmeldeseite – für sie entfällt nur die Prüfung durch Sentinel vor Sites, nicht die Anmeldung an Anwendungen.
 
+### 7.15 Geräte-Freigabe (Client auf den Endgeräten)
+
+Mit der Geräte-Freigabe kommen nur bekannte Endgeräte auf eine Site, ohne dass jemand feste IP-Adressen pflegt. Auf jedem Gerät läuft ein kleiner Dienst, `sentinel-device` (Windows-Dienst oder systemd-Dienst). Er meldet sich regelmäßig bei einer oder mehreren Sentinel-Sites. Sentinel gibt die Adresse frei, **von der die Meldung bei Caddy ankommt**. Meldet sich das Gerät nicht mehr, wird die Adresse nach kurzer Zeit von selbst wieder gesperrt.
+
+Typische Einsätze: Webanwendungen nur für Firmengeräte im Homeoffice, ohne VPN; OWA oder ein Intranet nur von verwalteten Rechnern; eine zusätzliche Hürde vor der Anmeldung.
+
+**Grenzen – bitte vor dem Einsatz lesen**
+
+- Freigegeben wird eine **Adresse**, kein Browser. Hinter NAT (Heimrouter, Firmen-Firewall, Mobilfunk mit CGNAT) teilen sich viele Geräte eine öffentliche Adresse – sie alle kommen hinein, solange ein Gerät dahinter sich meldet. Das Panel zeigt das an: „+N Geräte“ (weitere freigegebene Geräte mit derselben Adresse) und „N Clients“ (verschiedene Browser oder Programme von der Adresse in der letzten Stunde).
+- Läuft der Browser über einen Proxy, kommt er mit der Adresse des Proxys an, der Client aber direkt (er nutzt bewusst keinen Proxy). Dann passt die Freigabe nicht.
+- Für vertrauliche Anwendungen ist „Gerät **und** Anmeldung“ die richtige Wahl. „Nur Gerät“ eignet sich für Netze, in denen eine freigegebene Adresse genau zu einem Gerät oder einem vertrauenswürdigen Standort gehört.
+
+**Einrichten**
+
+1. *Site-Login & Konten › Geräte*: „Geräte-Freigabe einschalten“ und speichern.
+2. In der Policy der Site, Reiter „Zugriff“, Abschnitt „Geräte-Freigabe“, den Modus wählen und speichern (Tabelle unten). Optional dürfen nur Geräte bestimmter Gruppen hinein.
+3. Geräte bekannt machen – auf einem von zwei Wegen:
+   - **Gerät anlegen**: Das Panel erzeugt ein Token (`sdv1_…`, wird nur einmal angezeigt) und die passenden Installationsbefehle. Das Gerät ist sofort freigegeben.
+   - **Registrierungsschlüssel**: „Schlüssel erzeugen“ liefert einen gemeinsamen Schlüssel (`sdk_…`) für alle Geräte, etwa für ein Softwarepaket. Jedes Gerät erzeugt bei der Installation sein eigenes Token und erscheint als „wartet auf Freigabe“. Erst nach „Freigeben“ im Panel zählt es. Wartende Geräte stehen auch in den Hinweisen der Übersicht; nicht freigegebene Registrierungen verschwinden nach 7 Tagen.
+4. Den Client installieren – als Administrator bzw. root, mit der Datei aus dem Release:
+
+   ```
+   sentinel-device-v1.4.0-windows-amd64.exe install --url https://intranet.firma.de --token sdv1_…
+   sudo ./sentinel-device-v1.4.0-linux-amd64 install --url https://intranet.firma.de --key sdk_…
+   ```
+
+   `--url` kann mehrfach angegeben werden; jede Site mit der Direktive `sentinel` nimmt Meldungen an, auch eine, die selbst nicht im Gerätemodus ist. Mit `--ca-file` wird eine interne CA mitgegeben. Weitere Befehle: `status` (letzte Meldungen), `once` (Testmeldung), `uninstall [--purge]`. Für die Softwareverteilung (z. B. Empirum) läuft `install` ohne Rückfragen und liefert klare Exit-Codes. Alles Weitere steht in `client/README.md`.
+5. Kontrolle: In der Geräteliste erscheinen Adresse, Client-Version und „zuletzt gemeldet“. Das Anmeldeprotokoll zeigt jede neu freigegebene Adresse („Gerät freigegeben“). Der Request-Fluss zeigt die Stufe „Geräte-Freigabe“.
+
+**Modi pro Policy**
+
+| Modus | Freigegebenes Gerät | Anderes Gerät |
+|---|---|---|
+| aus | – | – |
+| nur Gerät | kommt hinein, **ohne** Anmeldung | 403 „Gerät nicht freigegeben“ |
+| Gerät und Anmeldung | muss sich zusätzlich anmelden (falls die Anmeldung eingeschaltet ist) | 403 |
+| Gerät oder Anmeldung | kommt ohne Anmeldung hinein | muss sich anmelden |
+
+- Pfad-Regeln mit eigener Anmeldung („Anmeldung an“, Gruppen, Benutzer, 2FA) verlangen sie auch von freigegebenen Geräten.
+- Pfad-Regeln mit „Erlauben“, ACME-Prüfungen, von der Anmeldung ausgenommene Pfade und die Maschinen-Endpunkte des OIDC-Servers (Token, Userinfo, JWKS …) prüfen kein Gerät.
+- Ohne eingeschaltete Anmeldung wirken „Gerät und Anmeldung“ und „Gerät oder Anmeldung“ wie „nur Gerät“. Die Übersicht weist darauf hin.
+- Der Testmodus der IP-Regeln gilt auch hier: Anfragen ohne freigegebenes Gerät werden nur als „Test: Gerät nicht freigegeben“ erfasst.
+- Ist die Geräte-Freigabe ausgeschaltet, lassen Policies im Modus „nur Gerät“ und „Gerät und Anmeldung“ niemanden hinein. Die Übersicht meldet das als Problem.
+
+**Einstellungen**
+
+| Einstellung | Vorgabe | Bedeutung |
+|---|---|---|
+| Meldeintervall | 60 s | So oft meldet sich ein Gerät (der Client übernimmt den Wert vom Server). |
+| Gültigkeit | 300 s | So lange bleibt eine Adresse nach der letzten Meldung frei; mindestens das Doppelte des Intervalls. |
+| IPv6-Präfix | /64 | IPv6 wird als Netz freigegeben, damit wechselnde Privacy-Adressen des Geräts weiter passen. |
+| Adressen pro Gerät | 4 | Je Adressfamilie, z. B. bei mehreren Internetanschlüssen; die am längsten nicht gemeldete fällt weg. |
+
+**Wie es funktioniert**
+
+- Der Client sendet je Site getrennt über IPv4 und IPv6 ein `POST /.sentinel/device` mit seinem Token. Caddy reicht die Meldung mit der Absenderadresse an das Panel weiter. Die Adresse bestimmt Caddy nach denselben Regeln wie überall (vertrauenswürdige Proxys); was der Client selbst über seine Adressen sagt, dient nur der Anzeige.
+- Die meldende Caddy-Instanz lässt die Adresse sofort durch. Alle anderen Instanzen erfahren es mit dem nächsten Zustand, meist innerhalb von ein bis zwei Sekunden.
+- Jede Adresse hat ein eigenes Ende (letzte Meldung + Gültigkeit). Erreicht ein Agent das Panel nicht mehr, verfällt seine Geräteliste nach der Gültigkeit (fail closed).
+- Gesperrte Adressen (IDS) können sich nicht melden. Fehlversuche (unbekanntes Token, falscher Schlüssel) sind auf 20 in 15 Minuten je Adresse (IPv6: je /64) begrenzt, Selbstregistrierungen auf 5 je Adresse. Höchstens 200 Geräte können gleichzeitig auf die Freigabe warten.
+
+**Verwalten**
+
+- **Sperren** entzieht alle Adressen eines Geräts sofort; das Gerät meldet sich weiter, wird aber abgewiesen. **Freigeben** hebt das auf.
+- **Token** erzeugt ein neues Token. Das alte gilt sofort nicht mehr; auf dem Gerät `install --url … --token <neu>` erneut ausführen.
+- **Entfernen** löscht das Gerät. Ein selbst registriertes Gerät meldet sich mit dem Registrierungsschlüssel danach erneut als „wartet auf Freigabe“; dagegen hilft nur, den Client zu deinstallieren oder den Schlüssel zu erneuern.
+- Meldet sich ein Gerät gleichzeitig von drei oder mehr Adressen einer Familie, entsteht ein Ereignis „Gerät … meldet sich gleichzeitig von N Adressen“. Bei mehreren Anschlüssen ist das normal, sonst kann das Token kopiert worden sein: dann Token erneuern.
+- Geräte (Tokens nur als Hash) und Einstellungen sind in der Sicherung enthalten, die freigegebenen Adressen nicht.
+
 ---
+
+### 7.16 Ohne Passwort per E-Mail anmelden (Magic Link)
+
+Zugangskonten mit E-Mail-Adresse können sich ohne Passwort anmelden. Sie bekommen eine E-Mail mit einem **Anmeldelink** und einem **achtstelligen Code**. Das gilt auf jeder Anmeldeseite des Site-Logins und auch an der Anmelde-Adresse des OIDC-Servers (Kapitel 7.14). Anwendungen, die Sentinel als Anmeldedienst nutzen, bekommen die Option also ohne eigene Einrichtung. AD-Konten und Konten von OAuth-Anbietern sind nicht betroffen.
+
+Die E-Mail ersetzt **das Passwort, nicht den zweiten Faktor.** Hat das Konto eine Authenticator-App oder einen Passkey, fragt Sentinel danach trotzdem den Code bzw. den Passkey ab. Dasselbe gilt, wenn die Policy einen zweiten Faktor verlangt (außer in den „Netzen ohne 2FA“) oder wenn eine OIDC-Anwendung „2FA verlangen“ gesetzt hat. Ein Zugriff auf das Postfach allein genügt dann nicht.
+
+#### 7.16.1 Einschalten (Administrator)
+
+1. Richte den E-Mail-Versand ein: *Einstellungen › Benachrichtigungen › SMTP*, mit Server und Absender (siehe Kapitel 11).
+2. Öffne *Site-Login & Konten › Self-Service*.
+3. Schalte unter „Ohne Passwort per E-Mail anmelden (Zugangskonten)“ den Punkt „Anmeldung per E-Mail“ ein.
+4. Lege „Link und Code gültig (Minuten)“ fest. Standard sind 15 Minuten, erlaubt sind 5 bis 60.
+5. Klicke auf „Speichern“.
+
+Ausschalten wirkt sofort: Die Option verschwindet von allen Anmeldeseiten, und offene Links und Codes gelten nicht mehr. Bestehende Sitzungen bleiben.
+
+**Je Site abschalten.** Im Reiter „Anmeldung“ einer Policy steht der Schalter „Per E-Mail anmelden“ (sichtbar, solange die Policy Zugangskonten zulässt). Standard ist „an“. Pfad-Regeln mit eigener Anmeldung übernehmen die Einstellung ihrer Policy. Wird die Option an einer Policy abgeschaltet, gelten auch die dort angeforderten offenen Links nicht mehr.
+
+Die Schaltfläche „Ohne Passwort per E-Mail anmelden“ erscheint nur, wenn alle diese Bedingungen erfüllt sind:
+
+- „Anmeldung per E-Mail“ ist aktiv, und SMTP-Server und Absender sind eingetragen. Fehlt SMTP, warnt das Panel.
+- Es gibt mindestens ein nicht gesperrtes Zugangskonto.
+- Die Policy bzw. Pfad-Regel lässt die Methode „Zugangskonten“ zu und hat „Per E-Mail anmelden“ nicht abgeschaltet.
+
+Eine E-Mail verschickt Sentinel nur unter denselben Bedingungen wie beim Zurücksetzen (Kapitel 7.8.1): Konto mit E-Mail-Adresse, nicht gesperrt oder abgelaufen, und die Site steht mit ihrem Hostnamen in der Caddy-Konfiguration.
+
+**Konten ganz ohne Passwort.** Ist die Anmeldung per E-Mail eingeschaltet, bietet „Zugangskonto anlegen“ die Option „ohne Passwort – nur per E-Mail-Link“. Ein solches Konto braucht eine E-Mail-Adresse und hat kein Passwort, das jemand erraten, abgreifen oder in einem Datenleck finden kann. In der Kontenliste trägt es das Kennzeichen „nur E-Mail-Link“. Auf „Mein Konto“ fehlt der Abschnitt „Passwort ändern“. Änderungen am zweiten Faktor bestätigt so ein Konto mit dem aktuellen Code (falls eingerichtet) oder durch eine Anmeldung innerhalb der letzten 10 Minuten. Ein Passwort kann die Administration später mit der Schaltfläche „Passwort“ in der Kontenliste vergeben. Wird die Anmeldung per E-Mail wieder ausgeschaltet, können sich passwortlose Konten nicht mehr anmelden, bis sie ein Passwort haben.
+
+#### 7.16.2 Ablauf für Benutzer
+
+1. Klicke auf der Anmeldeseite auf „Ohne Passwort per E-Mail anmelden“.
+2. Gib deinen Benutzernamen oder deine E-Mail-Adresse ein und klicke auf „Anmeldelink senden“.
+3. Sentinel antwortet immer gleich, ob es das Konto gibt oder nicht, und zeigt ein Feld für den Code.
+4. In der E-Mail mit dem Betreff „Anmeldung bei <Site>“ stehen ein Link und ein Code. Es gibt zwei Wege:
+   - **Gleiches Gerät:** Öffne den Link. Die Seite zeigt das Konto sowie Zeitpunkt, IP-Adresse und Gerät der Anforderung. Klicke auf „Jetzt anmelden“.
+   - **Anderes Gerät** (E-Mail auf dem Handy, Anmeldung am PC): Gib den Code im geöffneten Fenster ein und klicke auf „Anmelden“.
+5. Hat das Konto einen zweiten Faktor, folgt die übliche Abfrage. Danach landest du auf der Seite, die du ursprünglich aufrufen wolltest. Bei einer OIDC-Anmeldung geht es zurück zur Anwendung.
+
+#### 7.16.3 Sicherheit
+
+- Link und Code gelten **einmal**, nur für die eingestellte Zeit und nur auf der Site und Policy, auf der sie angefordert wurden. Wird einer von beiden eingelöst, verfallen der andere und alle übrigen offenen Links des Kontos.
+- Das Öffnen des Links meldet noch nicht an. Erst der Klick auf „Jetzt anmelden“ (ein POST von derselben Site) löst ihn ein. Virenscanner und Vorschaudienste, die Links in E-Mails aufrufen, verbrauchen ihn so nicht und melden niemanden an.
+- Der Code gilt nur zusammen mit dem Fenster, in dem er angefordert wurde (ein Ticket, das nur dieser Browser kennt). Nach fünf falschen Eingaben ist die Anforderung ungültig.
+- Anfragen sind begrenzt auf drei pro Name und IP-Adresse in 15 Minuten, und pro Konto gehen höchstens drei E-Mails in 15 Minuten heraus. Die Antwort verrät nie, ob ein Konto existiert.
+- Das Panel speichert Link, Code und Ticket nur als Hash. Sperren, Löschen oder „Abmelden“ (alle Sitzungen beenden) eines Kontos macht offene Links ungültig.
+- Im Anmeldeprotokoll stehen „Anmeldelink angefordert“, die Anmeldung mit „E-Mail-Link“ bzw. „E-Mail-Code“ als Methode und falsche Codes. Kann die E-Mail nicht verschickt werden, erscheint ein Ereignis „Anmelde-E-Mail konnte nicht gesendet werden“.
+
+Die Sicherheit dieser Anmeldung hängt am Postfach. Für Konten mit weitreichenden Rechten gehört deshalb ein zweiter Faktor dazu. Alternativ schaltest du die Option an den betreffenden Policies ab.
 
 ## 8. Caddyfile, Sites und Zertifikate
 
@@ -2773,6 +3083,7 @@ Aufruf: *Sites › Neue Site …* (Bearbeiter, Administrator). Der Assistent leg
 | „www-Variante anlegen und auf die Domain umleiten“ | zusätzliche Site `www.<domain>` mit Umleitung | aus |
 | „Zertifikat der internen CA (tls internal)“ | für interne Namen; der Assistent empfiehlt es bei `.local`, `.lan`, `.internal`, `.home.arpa`, `.intern` und Namen ohne Punkt | aus |
 | „Komprimieren (zstd, gzip)“ | Kompression | an |
+| „Nur quantensichere Verbindungen (TLS 1.3 mit ML-KEM)“ | schreibt `protocols tls1.3` und `curves x25519mlkem768` in den tls-Block (siehe 8.9); ältere Clients erreichen die Site dann nicht | aus |
 | „Verfügbarkeit überwachen (Monitor anlegen)“ | legt einen Monitor an (Intervall 60 s); nur mit Recht auf Policies | an |
 
 „Weiter: prüfen“ klicken.
@@ -2819,9 +3130,177 @@ Je CA zeigt die Seite:
 - Abgleich mit der laufenden Instanz: Signiert Caddy gerade mit einem anderen Intermediate als im Speicher liegt, erscheint „Caddy nutzt anderes …“ – meist steht ein Neustart oder Reload aus.
 - **Intermediate-Verlauf** mit der Zahl der damit ausgestellten Zertifikate.
 - **ACME-Endpunkte** aus der laufenden Konfiguration („Directory-URL“, Laufzeit, Policy).
-- **Ausgestellte Zertifikate** (per ACME an Clients und per `tls internal` an Caddy) mit Suche „Name, Seriennummer, Konto …“, Filtern nach Status („gültig“, „abgelaufen“, „widerrufen“), Quelle und Intermediate, Detailansicht und PEM-Download.
+- **Ausgestellte Zertifikate** (per ACME an Clients und per `tls internal` an Caddy) mit Suche „Name, Seriennummer, Konto …“, Filtern nach Status („gültig“, „abgelaufen“, „gesperrt“), Quelle und Intermediate, Spalte „Sperrinfo“ (was das Zertifikat über seine Sperrung sagt), Detailansicht und PEM-Download.
 
 Status von Root und Intermediate: „gültig“, „Erneuerung fällig“, „überfällig“, „abgelaufen“. Mit eingeschalteter Zertifikatswarnung meldet das Panel ablaufende oder abgelaufene CA-Zertifikate und ein abweichendes Intermediate (jeweils höchstens alle sechs Stunden).
+
+#### 8.8.1 Sperrinformationen: RFC 9608, CRL und OCSP
+
+Caddys interne CA stellt standardmäßig kurzlebige Zertifikate aus (12 Stunden). Sie enthalten keine Angaben zur Sperrung. Ein Client kann ein solches Zertifikat also nicht als gesperrt erkennen, und es gilt bis zum Ablauf. Caddy Sentinel ergänzt die CA um vier Varianten. Du wählst sie je Site:
+
+| Sperrangaben | Im Zertifikat | Sperren möglich | Geeignet für |
+|---|---|---|---|
+| **Keine Angabe** | nichts (wie `tls internal`) | nein | bisheriges Verhalten |
+| **RFC 9608** | Erweiterung `noRevAvail` (OID 2.5.29.56, nicht kritisch, Wert NULL) | nein, ausdrücklich | kurze Laufzeiten: Schutz durch Ablauf statt durch Sperre |
+| **Sperrliste (CRL)** | CRL-Verteilpunkt | ja | Clients, die Sperrlisten laden (Windows, Java, OpenSSL mit `-crl_check`) |
+| **OCSP** | Adresse des OCSP-Responders | ja | Echtzeit-Abfrage; Caddy heftet die Antwort an (Stapling) |
+| **CRL + OCSP** | beides | ja | empfohlen, wenn gesperrt werden soll |
+
+Optional kommt die Adresse des Ausstellerzertifikats dazu (AIA „CA Issuers“). Clients ergänzen damit eine unvollständige Zertifikatskette selbst.
+
+**Was ein Client tatsächlich prüft, entscheidet der Client.** Browser prüfen Sperren bei privaten CAs oft gar nicht oder nur „weich“, d. h. bei einem nicht erreichbaren Verteilpunkt gilt das Zertifikat weiter. Windows (CryptoAPI), Java, .NET und OpenSSL/curl mit Sperrprüfung werten CRL und OCSP aus. Teste die Sperrprüfung mit den Clients, die du tatsächlich einsetzt (Beispiele unten).
+
+**Was dahintersteht.** Das Sperr-Modul ist Teil der Caddy-Builds von Caddy Sentinel (ab v1.8.0). Es bringt drei Bausteine mit:
+
+- **Issuer `internal_extended`:** Er stellt Zertifikate aus derselben CA aus wie `tls internal` und fügt die gewählten Angaben hinzu.
+- **Handler `sentinel_pki`:** Er liefert die Sperrlisten, den OCSP-Responder und die CA-Zertifikate per HTTP aus. Die Site mit diesem Handler heißt im Panel „Verteilpunkt“.
+- **Admin-API `/sentinel/pki/`:** Über Caddys Admin-API sperrt das Panel Zertifikate. Bei entfernten Instanzen läuft das über den Agenten. Sperren verlangt dort Vollzugriff, lesen genügt Lesezugriff.
+
+Die Sperrliste liegt im Speicher von Caddy neben der CA (`sentinel_pki/<ca>/`). Instanzen mit gemeinsamem Speicher teilen sie.
+
+**Rotation der Intermediates.** Caddy erneuert sein Intermediate regelmäßig (Standard: alle 7 Tage). Jede Sperrliste gehört deshalb zu genau einem Aussteller. Ihre Adresse enthält dessen Schlüsselkennung (SKI): `/crl/<ca>/<ski>.crl`. Der Issuer bewahrt jedes Intermediate auf, mit dem er signiert hat, mit Zertifikat und Schlüssel im Speicher neben Caddys eigenen CA-Dateien. So lassen sich Zertifikate früherer Intermediates sperren, bis diese ablaufen. Dafür signiert Sentinel deren Sperrlisten und OCSP-Antworten weiterhin.
+
+**Eine Site umstellen** (Rolle Bearbeiter oder Administrator):
+
+1. Öffne *Interne CA* und gehe zum Abschnitt „Sperrinformationen (RFC 9608 · CRL · OCSP)“.
+2. Klicke in der Tabelle „Sites dieser CA“ bei der Site auf „Ändern“.
+3. Wähle die Sperrangaben. Für CRL und OCSP trägst du die **Adresse des Verteilpunkts** ein, z. B. `http://pki.firma.lan`. Clients müssen den Namen auflösen können, und er muss auf diesen Caddy zeigen.
+4. Lass „Verteilpunkt-Site anlegen, falls es sie noch nicht gibt“ eingeschaltet. Sentinel ergänzt dann die Caddyfile um `http://pki.firma.lan { sentinel_pki }`.
+5. Prüfe die Änderung mit „Vorschau“ (Unterschiede und Prüfergebnis von Caddy).
+6. Klicke auf „Übernehmen“. Die Caddyfile wird als Version gespeichert und Caddy neu geladen.
+
+Jede Variante legt ihre Zertifikate in einem eigenen Speicherbereich ab. Nach einem Wechsel stellt Caddy deshalb **sofort** ein neues Zertifikat mit den neuen Angaben aus. CA, Laufzeit (`lifetime`) und `sign_with_root` der Site bleiben erhalten, ebenso andere tls-Einstellungen wie `curves`.
+
+Verteilpunkte gehören auf **HTTP**, nicht HTTPS (RFC 5280, RFC 6960): Ein Client lädt die Sperrinformationen, bevor er einer TLS-Verbindung vertraut. Für Sites, deren Zertifikate auf einen Verteilpunkt verweisen, den keine Site ausliefert, warnt das Panel.
+
+**Ein Zertifikat sperren:**
+
+1. Öffne die Details des Zertifikats in der Liste „Ausgestellte Zertifikate“.
+2. Klicke auf „Sperren …“.
+3. Wähle einen Grund:
+   - „Schlüssel kompromittiert“
+   - „Ersetzt“
+   - „Betrieb eingestellt“
+   - „Zugehörigkeit geändert“
+   - „Berechtigung entzogen“
+   - „Vorläufig sperren“
+   - „Ohne Angabe“
+4. Trag bei Bedarf eine Notiz ein und bestätige mit „Sperren“.
+
+Eine endgültige Sperre gilt bis zum Ablauf des Zertifikats. Nur „Vorläufig sperren“ (certificateHold) lässt sich mit „Sperre aufheben“ zurücknehmen. Danach steht der Eintrag unter „Gesperrte Zertifikate“, mit Grund, Zeitpunkt, Benutzer und Notiz, und das Audit-Log vermerkt die Aktion.
+
+Wann die Sperre wirkt:
+
+- **Sperrliste:** Sie wird sofort neu signiert. Ein Client, der noch eine ältere Liste zwischengespeichert hat, sieht die Sperre erst, wenn diese abläuft. Die Gültigkeit ist standardmäßig 4 Stunden, einstellbar mit `crl_validity`.
+- **OCSP:** Clients erfahren die Sperre bei der nächsten Abfrage. Antworten gelten standardmäßig 1 Stunde (`ocsp_validity`).
+- **Caddys eigenes Zertifikat:**
+  - Mit OCSP bemerkt Caddy die Sperre bei der nächsten Statusabfrage. Das ist in der Regel innerhalb einer Stunde, nach einem Neustart sofort. Caddy holt sich dann von selbst ein neues Zertifikat.
+  - Ohne OCSP liefert Caddy das gesperrte Zertifikat bis zur nächsten Erneuerung weiter aus. Sofort ersetzt es Caddy, wenn du die Site auf andere Sperrangaben umstellst.
+- **RFC 9608 oder keine Angabe:** Die Sperre wird nur vermerkt. Das Zertifikat sagt den Clients, dass es keine Sperrinformation gibt, oder sagt gar nichts dazu. Der Dialog weist darauf hin.
+
+Die Tabelle „Sperrlisten je Aussteller“ zeigt je Intermediate die aktuelle CRL-Nummer, wann sie signiert wurde, bis wann sie gilt und wie viele Einträge sie hat. Über „CRL“ lädst du sie herunter. Darunter stehen die Abrufe von Sperrlisten und OCSP seit dem Start von Caddy.
+
+**Von Hand in der Caddyfile:**
+
+```caddyfile
+intern.firma.lan {
+	tls {
+		issuer internal_extended {
+			ca       local          # optional, Standard: local
+			lifetime 12h            # optional, Standard: 12h
+			pki_url  http://pki.firma.lan
+			crl                     # CRL-Verteilpunkt  <pki_url>/crl/<ca>/<ski>.crl
+			ocsp                    # OCSP-Responder    <pki_url>/ocsp/<ca>
+			ca_issuers              # Ausstellerzertifikat <pki_url>/ca/<ca>/<ski>.crt
+		}
+	}
+	reverse_proxy localhost:8080
+}
+
+kurzlebig.firma.lan {
+	tls {
+		issuer internal_extended {
+			lifetime 12h
+			no_rev_avail            # RFC 9608 – schließt crl und ocsp aus
+		}
+	}
+	reverse_proxy localhost:8081
+}
+
+http://pki.firma.lan {
+	sentinel_pki {
+		crl_validity  4h        # optional, mindestens 10m
+		ocsp_validity 1h        # optional, mindestens 5m
+	}
+}
+```
+
+Wer die Sperrinformationen woanders bereitstellt, gibt eigene Adressen an: `crl_distribution_point`, `ocsp_server` und `issuing_certificate_url`. In diesen Adressen werden `{ca}` und `{ski}` ersetzt. Solche Sites stellt das Panel nicht um, sie bleiben Sache des Editors.
+
+Der Verteilpunkt liefert diese Pfade aus:
+
+- `GET /crl/<ca>/<ski>.crl`: die Sperrliste (DER)
+- `POST /ocsp/<ca>` und `GET /ocsp/<ca>/<Anfrage in Base64>`: OCSP nach RFC 6960
+- `GET /ca/<ca>/root.crt` und `GET /ca/<ca>/<ski>.crt`: die CA-Zertifikate (DER)
+
+Andere Pfade gibt der Handler an den nächsten Handler weiter. Der Verteilpunkt kann also auch auf einer bestehenden HTTP-Site laufen.
+
+**Prüfen mit OpenSSL:**
+
+```bash
+openssl s_client -connect intern.firma.lan:443 -showcerts </dev/null   # Kette holen: leaf.pem, inter.pem
+openssl x509 -in leaf.pem -noout -ext crlDistributionPoints,authorityInfoAccess
+curl -s http://pki.firma.lan/ca/local/root.crt | openssl x509 -inform der -out root.pem
+curl -s <CRL-Adresse aus dem Zertifikat> | openssl crl -inform der -out crl.pem
+cat inter.pem root.pem crl.pem > ca-crl.pem
+openssl verify -crl_check -CAfile ca-crl.pem leaf.pem       # „certificate revoked“ nach einer Sperre
+openssl ocsp -issuer inter.pem -cert leaf.pem -url http://pki.firma.lan/ocsp/local -CAfile <(cat inter.pem root.pem)
+```
+
+**Grenzen:**
+
+- Zertifikate, die Clients über `acme_server` beziehen, enthalten keine Sperrangaben. Ihre Sperrung läuft über ACME (Spalte „Quelle“). In Sentinel vermerkte Sperren erscheinen trotzdem in der Sperrliste ihres Ausstellers.
+- Intermediates selbst lassen sich nicht sperren: Für eine Sperrliste der Root bräuchte der Root-Schlüssel einen eigenen, abgesicherten Betrieb. Gegen ein kompromittiertes Intermediate hilft, es zu erneuern und die Root neu zu verteilen.
+- Sites, die ihr Zertifikat nur über die globale Option `local_certs` beziehen, brauchen für Sperrangaben einen eigenen tls-Block.
+- Wer welchen Teil der PKI verantwortet und wie lange Zertifikate gelten, gehört in ein PKI-Konzept. Das Sperr-Modul allein weist keine normgerechte PKI nach.
+
+
+### 8.9 TLS & Verschlüsselung (Post-Quanten, ML-KEM)
+
+Aufruf: *Schutz › TLS & Verschlüsselung*. Die Seite zeigt je Site, wie Caddy die Verbindungen verschlüsselt und welcher Schlüsselaustausch tatsächlich ausgehandelt wurde.
+
+**Worum es geht.** Wer heute verschlüsselten Verkehr aufzeichnet, könnte ihn mit einem künftigen Quantencomputer entschlüsseln („harvest now, decrypt later“). Dagegen schützt der **Schlüsselaustausch**: ML-KEM (FIPS 203), in TLS als Hybrid **X25519MLKEM768** zusammen mit dem klassischen X25519 – die Verbindung bleibt sicher, solange eines der beiden Verfahren hält. Caddy bietet X25519MLKEM768 standardmäßig an, aktuelle Browser (Chrome, Edge, Firefox, Safari) nutzen es. RSA bzw. ECDSA im Zertifikat sind dagegen *Signaturen*: Sie müssen nur beim Verbindungsaufbau halten; ein späterer Quantencomputer entschlüsselt damit keinen aufgezeichneten Verkehr. Post-Quanten-Signaturen (ML-DSA, FIPS 204) unterstützen öffentliche CAs und Browser noch nicht.
+
+**Kennzahlen** (Zeitraum 24 Stunden bis 90 Tage): Anteil der TLS-Verbindungen mit ML-KEM, Anteil klassischer TLS-Verbindungen, unverschlüsselte Anfragen (HTTP) und die Zahl der Sites mit „Nur Post-Quanten“ bzw. ohne ML-KEM. Gezählt wird jede Anfrage, exakt und unabhängig von der Stichprobe – die Agenten melden TLS-Version und Schlüsselaustausch ab v1.6.0 mit.
+
+**Tabelle „Sites“**
+
+| Spalte | Bedeutung |
+|---|---|
+| Einstellung | **ML-KEM + klassisch** (Caddy-Standard), **Nur Post-Quanten** (TLS 1.3 mit X25519MLKEM768, Clients ohne ML-KEM scheitern beim Verbindungsaufbau), **Nur klassisch** (`curves` ohne `x25519mlkem768` – rot), **Kein HTTPS** |
+| Verbindungen | Balken: grün ML-KEM, gelb klassisch, rot HTTP |
+| TLS-Version / Schlüsselaustausch | die häufigsten Kombinationen, z. B. `1.3/X25519MLKEM768`, `1.2/X25519` |
+| HSTS | ob die Policy der Site `Strict-Transport-Security` sendet (Link zum Reiter „Header“) |
+| Hinweise | was die Site sicherer machen würde: ML-KEM wieder anbieten, „Nur Post-Quanten“ möglich (alle Verbindungen nutzten bereits ML-KEM), HSTS einschalten, RSA-Zertifikat durch ECDSA ersetzen |
+
+**Einstellung ändern** (Rolle Bearbeiter oder Administrator):
+
+1. „Nur Post-Quanten …“ bzw. „Standard …“ / „ML-KEM wieder anbieten …“ klicken.
+2. Der Dialog nennt, wie viele TLS-Verbindungen im Zeitraum **ohne** ML-KEM kamen – diese Clients wären ausgesperrt. „Betroffene Clients anzeigen“ listet sie nach User-Agent (aus den gespeicherten Anfragen; bei einer Stichprobe also nicht vollständig).
+3. Die Vorschau zeigt den geänderten Site-Block und das Prüfergebnis von Caddy.
+4. „Übernehmen“ schreibt die Caddyfile (als Version, wie im Editor – zurückholbar unter 8.3) und lädt Caddy neu.
+
+„Nur Post-Quanten“ setzt im tls-Block der Site `protocols tls1.3` und `curves x25519mlkem768`; vorhandene `tls internal`, Zertifikatsdateien oder `client_auth` bleiben. „Standard“ entfernt `curves` und `protocols` wieder. Die Änderung gilt für den ganzen Site-Block (alle Adressen darin). Sites aus Snippets oder JSON-Konfigurationen bitte im Editor anpassen.
+
+**Wen „Nur Post-Quanten“ aussperrt:** Browser vor etwa Ende 2024, curl/OpenSSL vor 3.5, ältere Java- und .NET-Laufzeiten, viele Monitoring-Systeme, Geräte und Bibliotheken. Für interne Anwendungen mit bekannten Clients gut geeignet; für öffentliche Sites erst, wenn die Tabelle keine klassischen Verbindungen mehr zeigt. Let's Encrypt prüft Domains auch über Port 80 (HTTP-01) – die Zertifikatserneuerung hängt also nicht davon ab.
+
+**Verbindungen zu Backends.** Für `reverse_proxy` zu https-Backends zeigt die Seite, ob Caddy ML-KEM anbietet (abgeschaltet nur durch `tls_curves` ohne `x25519mlkem768`) und ob das Zertifikat des Backends geprüft wird. `tls_insecure_skip_verify` erzeugt eine Warnung – besser `tls_trust_pool` mit der CA des Backends.
+
+**Was sonst schon quantensicher ist.** Agent ↔ Panel, Monitore, Threat-Feeds, Geräte-Client und Caddy → Backend nutzen Gos Voreinstellung mit ML-KEM, sobald die Gegenstelle es kann. Sicherungen sind mit AES-256-GCM verschlüsselt (symmetrisch, auch gegen Quantencomputer ausreichend). Sitzungen und Releases sind mit Ed25519 signiert, der OIDC-Server signiert mit RS256 oder ES256 (Signaturen, siehe oben).
+
+**Anfrage-Details** zeigen unter „Verschlüsselung“ TLS-Version und Schlüsselaustausch der einzelnen Anfrage mit „quantensicher“ bzw. „klassisch“.
+
+**Warnungen** (Übersicht): Post-Quanten-Schlüsselaustausch einer Site abgeschaltet, Backend-Zertifikat ungeprüft, Backend-Verbindung ohne ML-KEM.
 
 ---
 
@@ -2946,7 +3425,7 @@ Der Agent ist Teil des Caddy-Programms und wird über die globale Option `sentin
 		panel         https://sentinel.example.com
 		token_file    /etc/caddy/sentinel-agent.token
 		cache_file    /var/lib/caddy/.local/share/caddy/sentinel-state.json
-		fail_closed
+		max_state_age 24h
 		remote        full
 		caddyfile     /etc/caddy/Caddyfile
 		admin         http://localhost:2019
@@ -2962,7 +3441,9 @@ Der Agent ist Teil des Caddy-Programms und wird über die globale Option `sentin
 | `token` | Token direkt | `SENTINEL_TOKEN` |
 | `token_file` | Datei mit dem Token, wenn kein `token` gesetzt ist | `SENTINEL_TOKEN_FILE`, sonst `/var/lib/caddy-sentinel/agent.token` |
 | `cache_file` | Zwischenspeicher für den letzten Stand (Policies, Sperren) | `<Caddy-Datenverzeichnis>/sentinel-state.json` |
-| `fail_closed` | ohne jeden bekannten Stand alle Anfragen mit 503 ablehnen | aus |
+| `fail_open` | ohne jeden bekannten Stand Anfragen ungeprüft durchlassen (Verhalten vor v1.5.1) | aus – ohne Stand antwortet der Agent mit 503 |
+| `fail_closed` | ältere Schreibweise; ist seit v1.5.1 Standard und wird ignoriert | – |
+| `max_state_age` | hat der Agent so lange (z. B. `30m`, `24h`) nichts vom Panel gehört, gilt sein Stand als veraltet: Sites mit Sentinel antworten mit 503 (ACME ausgenommen). Pro Site überschreibbar | `0` = keine Grenze |
 | `remote` | `off`, `read` oder `full` (siehe 9.3) | `SENTINEL_REMOTE`, sonst `read` |
 | `caddyfile` | Caddyfile für `remote full` | `SENTINEL_CADDYFILE` |
 | `admin` | Admin-API dieses Caddy für die Fernverwaltung (`http://host:port` oder `unix//pfad/zum.sock`) | Caddys eigene Vorgabe: `CADDY_ADMIN`, sonst `localhost:2019` |
@@ -2974,9 +3455,24 @@ Der Agent ist Teil des Caddy-Programms und wird über die globale Option `sentin
 - Jeden Stand speichert er im `cache_file`. Startet Caddy, während das Panel nicht erreichbar ist, lädt der Agent diesen Stand und schützt sofort.
 - Fällt das Panel im Betrieb aus, gilt der letzte Stand weiter: Sperren, WAF, Ratelimits und bestehende Site-Anmeldungen funktionieren. Neue Site-Anmeldungen brauchen das Panel. Telemetrie puffert der Agent bis 20.000 Einträge und verwirft darüber hinaus (gezählt) – Caddy wartet nie auf das Panel.
 - Ein fehlerhafter Stand vom Panel legt Caddy nicht lahm; der Agent behält den vorherigen. Lässt sich eine einschränkende Pfad-Regel oder eine blockierende WAF einer Policy nicht übernehmen und gibt es keine frühere funktionierende Fassung, antwortet diese Policy mit 503, statt ungeschützt zu öffnen.
-- Kennt der Agent **gar keinen** Stand (erster Start, kein Cache, Panel nicht erreichbar), lässt er Anfragen standardmäßig ungeprüft durch. Mit `fail_closed` lehnt er sie stattdessen mit 503 ab.
+- Kennt der Agent **gar keinen** Stand (erster Start, kein Cache, Panel nicht erreichbar), antwortet er mit 503 („Vorübergehend nicht verfügbar“, Aktion `stale_state`). ACME-Prüfungen kommen durch, damit Zertifikate ausgestellt werden können. Wer das alte Verhalten braucht (z. B. eine öffentliche Seite, die auch ohne Panel erreichbar sein muss): `fail_open`.
+- **Veralteter Stand:** Ohne `max_state_age` gilt der letzte Stand unbegrenzt – auch widerrufene Sitzungen, entfernte Konten und aufgehobene Gerätefreigaben wirken dann erst, wenn das Panel wieder erreichbar ist. Mit `max_state_age 24h` antworten Sites nach 24 Stunden ohne Panel mit 503. Das Alter zählt ab der letzten Antwort des Panels (auch „unverändert“ alle ~25 Sekunden) bzw. nach einem Neustart ab dem Zeitpunkt der Cache-Datei.
+- **Feste Policy in der Direktive:** `sentinel <policy-id>` fällt nie auf eine andere Policy zurück. Fehlt die Policy im Stand dieser Instanz (gelöscht oder einer anderen Instanz zugeordnet), antwortet die Site mit 503 (Aktion `policy_missing`); die Seite „Sites“ zeigt „Policy fehlt“.
+- **WAF im Block-Modus:** Lässt sich eine Anfrage nicht vollständig prüfen (Body bricht ab, Zwischenspeicher voll), wird sie abgelehnt (400, Aktion `waf_error`) statt ungeprüft weitergereicht. Im Erkennungsmodus läuft sie durch und wird gemeldet.
 
-**Tipp:** `fail_closed` lohnt sich für Sites, die ohne Anmeldung keinesfalls erreichbar sein dürfen. Dann aber darauf achten, dass der Cache auf dem Server erhalten bleibt.
+**Pro Site:** `max_state_age` gilt auch in der Direktive und überschreibt die globale Grenze:
+
+```caddyfile
+intern.example.com {
+	sentinel {
+		policy        intern
+		max_state_age 30m
+	}
+	reverse_proxy 10.0.0.5:8080
+}
+```
+
+**Tipp:** Für Sites mit Anmeldung oder Gerätefreigabe eine Grenze setzen, die zur erwarteten Ausfallzeit des Panels passt. Den Cache auf dem Server erhalten (Backups, Container-Volume) – ohne ihn bleibt jede Site bis zum ersten Kontakt geschlossen.
 
 ---
 
@@ -3115,7 +3611,10 @@ Mit „Unverschlüsselt herunterladen“ entsteht stattdessen eine JSON-Datei mi
 | Threat-Feeds (eigene Listen mit Inhalt), Monitore | aktive Sperren |
 | befristete Einträge | Caddyfiles und deren Versionen |
 | Zugangskonten des Site-Logins mit Passwort-Hash, 2FA-Schlüssel und Passkeys | Agent-Token, Instanzen |
-| Site-Zugriffstokens (nur Prüfsummen) | |
+| Site-Zugriffstokens (nur Prüfsummen) | Angreifer-Historie mit „immer/nie sperren“, Audit-Protokoll |
+| Geräte (Token-Prüfsummen), Firewall-Listen (Token-Prüfsummen), OIDC-Anwendungen | Signaturschlüssel des OIDC-Servers (werden neu erzeugt – Anwendungen müssen ihn neu laden) |
+
+Die Sicherung ist ein **Konfigurationsexport**, kein vollständiger Wiederherstellungspunkt: Ein daraus wiederhergestelltes Panel kennt Listen und Token, aber keine Historie – die Firewall-Listen sind danach zunächst leer bzw. anders. Für die vollständige Sicherung siehe Kapitel 11.4. Lässt sich ein Bereich beim Erstellen nicht lesen, bricht die Sicherung mit einer Fehlermeldung ab, statt eine unvollständige Datei zu liefern. Format-Version: 3 (seit v1.5.1).
 
 
 **Sicherung einspielen:**
@@ -3124,7 +3623,9 @@ Mit „Unverschlüsselt herunterladen“ entsteht stattdessen eine JSON-Datei mi
 2. Optional „Auch globale Einstellungen übernehmen“ einschalten. Ohne den Schalter bleiben die Einstellungen des Zielsystems unverändert.
 3. „Backup einspielen“ klicken.
 
-Policies, Regelsätze, Feeds und Monitore mit derselben ID werden überschrieben, alle anderen bleiben erhalten. Zugangskonten, die es schon gibt, bleiben unverändert; nur fehlende werden angelegt. Befristete Einträge werden nur übernommen, wenn sie noch nicht abgelaufen sind. Die Meldung nennt die Zahl der eingespielten Policies, Regelsätze, Feeds und Monitore; Fehler einzelner Einträge listet der Dialog „Teilweise eingespielt“.
+Vor dem Einspielen prüft das Panel die **ganze Datei** mit denselben Regeln wie die Oberfläche (Firewall-Listen, Passwortregeln, Geräte-Freigabe, Angreifer-Historie, Feeds, Monitore, Policies, Regelsätze, Netze, doppelte IDs, Format der Prüfsummen). Ist auch nur ein Eintrag ungültig, wird **nichts** übernommen; der Dialog „Backup nicht eingespielt“ listet die Gründe. Dateien einer neueren Format-Version als 3 lehnt das Panel ab (mit einer passenden Sentinel-Version einspielen). Für Skripte: `POST /api/backup/restore` mit `"dry_run": true` prüft nur und meldet, was übernommen würde.
+
+Policies, Regelsätze, Feeds und Monitore mit derselben ID werden überschrieben, alle anderen bleiben erhalten. Zugangskonten, die es schon gibt, bleiben unverändert; nur fehlende werden angelegt. Befristete Einträge werden nur übernommen, wenn sie noch nicht abgelaufen sind. Die Meldung nennt die Zahl der eingespielten Policies, Regelsätze, Feeds und Monitore. Scheitert danach trotzdem ein einzelner Eintrag (z. B. Datenbankfehler), antwortet das Panel mit 207 statt 200 und der Dialog „Teilweise eingespielt – bitte prüfen“ listet, was fehlt.
 
 Die Sicherung eignet sich, um Regeln auf einen zweiten Server zu übertragen. Für eine vollständige Wiederherstellung nach einem Serverausfall siehe Kapitel 11.4.
 
@@ -3135,6 +3636,25 @@ Passwort, Zwei-Faktor-Anmeldung, Sitzungen und API-Tokens beschreibt Kapitel 7. 
 ### 10.9 Über & Lizenzen
 
 Zeigt die Version, die Lizenz (Apache License 2.0) und die NOTICE-Datei, die Pflicht-Quellenangaben der geladenen GeoIP-Datenbanken, einen Hinweis zu den Nutzungsbedingungen externer Datenquellen und unter „Enthaltene Software Dritter“ die Lizenzen aller enthaltenen Komponenten mit Suche („Komponente suchen …“) und Download „THIRD_PARTY_LICENSES.txt herunterladen“. In selbst gebauten Entwickler-Versionen ist diese Liste leer.
+
+
+### 10.10 Passwortregeln
+
+Unter *Einstellungen › Passwortregeln* (nur Administratoren) legst du fest, welche Passwörter Sentinel ablehnt. Die Regeln gelten für jedes Passwort, das jemand in Sentinel wählt: Panel-Benutzer (Anlegen, Ändern, eigenes Passwort, Ersteinrichtung), Zugangskonten der Site-Anmeldung, Passwortänderung und -zurücksetzung im Self-Service. Vom Panel erzeugte Passwörter sind ausgenommen. Für Windows-/Domänenkonten gilt die Richtlinie der Domäne.
+
+**Immer:** mindestens 10 Zeichen, höchstens 72 Byte, nicht der Benutzername, nicht das bisherige Passwort.
+
+| Regel | Wirkung | Standard |
+|---|---|---|
+| Häufige Passwörter ablehnen | eingebaute Liste mit rund 260.000 häufigen Passwörtern ab 10 Zeichen (aus SecLists, MIT-Lizenz, auch deutsche Listen); offline, als Hash-Präfixe gespeichert | an |
+| Benutzernamen ablehnen | auch Teile wie Vor- oder Nachname (`max.mustermann`, `DOMÄNE\user`, `user@domain`) | an |
+| Verbotene Wörter | z. B. Firmenname, Ort, Produktnamen; ab 3 Zeichen; Groß-/Kleinschreibung und einfache Ersetzungen (0→o, 1→i, 3→e, 4→a, 5→s, 7→t, @→a, $→s) zählen nicht | leer |
+| Pwned Passwords: online | Abgleich mit den über 900 Mio. Passwörtern aus Datenlecks von Have I Been Pwned per k-Anonymität: nur die ersten 5 Zeichen des SHA-1-Hashs verlassen den Server, die Antwort ist aufgefüllt (Padding). Statt des öffentlichen Dienstes kann ein eigener Spiegel der Range-API eingetragen werden. | aus |
+| Pwned Passwords: lokale Datei | dieselbe Prüfung offline gegen eine Datei mit einer Zeile „SHA1:Anzahl“, nach Hash sortiert (so schreibt der `haveibeenpwned-downloader` die Datei im Einzeldatei-Modus, rund 40 GB). Das Panel sucht darin per Bisektion; die Datei muss für den Panel-Benutzer lesbar sein. | – |
+| Ablehnen ab Fundstellen | wie oft ein Passwort in Lecks vorkommen muss | 1 |
+| Wenn die Online-Prüfung nicht erreichbar ist | ablehnen oder (Standard) annehmen und einmal pro Stunde ins Log schreiben | annehmen |
+
+„Testen“ prüft ein Passwort gegen die gespeicherten Regeln, ohne es zu speichern oder zu protokollieren.
 
 ---
 
@@ -3245,15 +3765,18 @@ Für eine vollständige Sicherung unter systemd gehören dazu:
 - `/etc/default/caddy-sentinel`,
 - `/var/lib/caddy/.local/share/caddy/` (Zertifikate und Interne CA).
 
-Die Datenbank konsistent sichern: Panel kurz stoppen, kopieren, wieder starten.
+Die Datenbank konsistent sichern – **im laufenden Betrieb** mit der Online-Sicherung des Panels (SQLite `VACUUM INTO`, prüft die Kopie mit `integrity_check`, Datei nur für den Besitzer lesbar, überschreibt nichts):
 
 ```bash
-sudo systemctl stop caddy-sentinel
-sudo tar czf /root/sentinel-$(date +%F).tgz /var/lib/caddy-sentinel /etc/caddy /etc/default/caddy-sentinel
-sudo systemctl start caddy-sentinel
+d=$(date +%F)
+sudo -u caddy-sentinel caddy-sentinel -data /var/lib/caddy-sentinel/data -backup-db /var/lib/caddy-sentinel/data/backup-$d.db
+sudo tar czf /root/sentinel-$d.tgz --exclude='data/sentinel.db*' /var/lib/caddy-sentinel /etc/caddy /etc/default/caddy-sentinel /var/lib/caddy/.local/share/caddy
+sudo rm /var/lib/caddy-sentinel/data/backup-$d.db
 ```
 
-Caddy läuft währenddessen weiter und schützt mit dem zuletzt bekannten Stand.
+Die Kopie enthält alles (Historie, Sperren, Benutzer, Tokens, Audit). Beim Zurückspielen die Datei `data/backup-<datum>.db` in `data/sentinel.db` umbenennen (ohne `-wal`/`-shm`). Das Archiv enthält Geheimnisse (Hashes, OIDC-Schlüssel, Zertifikate): verschlüsselt und getrennt aufbewahren, und die Wiederherstellung regelmäßig auf einem Testsystem üben.
+
+Alternativ: Panel kurz stoppen, `/var/lib/caddy-sentinel` kopieren, wieder starten. Caddy läuft währenddessen weiter und schützt mit dem zuletzt bekannten Stand.
 
 **Wiederherstellen auf einem neuen Server:**
 
@@ -3508,8 +4031,8 @@ Solange der Agent offline ist, schützt Caddy mit dem zuletzt bekannten Stand we
 Das Panel kennt vier Rollen:
 
 - **Administrator:** alles, einschließlich Benutzer, Einstellungen und Caddy-Instanzen
-- **Bearbeiter:** Caddyfile, Policies, Regelsätze, Feeds, Monitore und Sperren
-- **Support:** alles sehen, Sperren setzen und aufheben
+- **Bearbeiter:** Caddyfile, Policies, Regelsätze, Feeds, Monitore, Sperren, „immer/nie sperren“ für die Firewall-Listen und Kampagnen-Aktionen
+- **Support:** alles sehen, einzelne Sperren setzen und aufheben
 - **Leser:** nur lesen
 
 Jede Rolle enthält die Rechte der darunterliegenden. Lokale Benutzer erhalten ihre Rolle unter *Einstellungen › Benutzer*. AD- und OAuth-Konten erhalten sie bei jeder Anmeldung aus ihren Gruppen (siehe Kapitel 7.12). API-Tokens haben höchstens die Rolle ihres Kontos (siehe Kapitel 7.13). Welche Aktionen auf einer Caddy-Instanz überhaupt möglich sind, hängt zusätzlich von deren Modus ab (siehe Kapitel 9).
@@ -3538,6 +4061,7 @@ Legende: ✓ = erlaubt, – = nicht erlaubt.
 | Befristet „Nie sperren“ (global) eintragen | ✓ | ✓ | ✓ | – |
 | Befristete globale Einträge vorzeitig entfernen | ✓ | ✓ | ✓ | – |
 | Stummschaltungen von Benachrichtigungen aufheben | ✓ | ✓ | ✓ | – |
+| „Immer sperren“/„nie sperren“ für die Firewall-Listen, Kampagnen-Aktionen (Massensperren, Netz sperren, auf Firewall-Listen) | ✓ | ✓ | – | – |
 | **Policies und Regeln** | | | | |
 | Policies anlegen, ändern, löschen; Standard-Policy festlegen | ✓ | ✓ | – | – |
 | Login-Einstellungen einer Policy (Reiter „Anmeldung“, Anmeldung in Pfad-Regeln) | ✓ | ✓ | – | – |
@@ -3612,8 +4136,9 @@ stellt auch Caddyfile und Einstellungsdatei zurück, und Sicherungen sind versch
   die Fernverwaltung auf `off`, zeigt das Panel die zuletzt gespiegelten Zertifikate bzw. eine Fehlermeldung. Der
   Agent liest Caddys Speicher – das Datenverzeichnis oder einen eigenen `storage` (Datenbank, S3 …) über dessen
   Schnittstelle, in beiden Fällen nur Zertifikate, nie Schlüssel.
-- `SHA256SUMS` ist per SSH signiert, sobald der Repository-Inhaber den Schlüssel eingerichtet hat
-  (docs/INSTALL.md); `install.sh` und `caddy-sentinel-update` prüfen die Signatur dann zwingend. Die Signatur
+- `SHA256SUMS` ist per SSH signiert; seit v1.5.1 verweigert die Release-Action unsignierte Releases, und
+  `install.sh` und `caddy-sentinel-update` laden ohne gültige Signatur nichts (nur ausdrücklich mit
+  `--skip-signature`, z. B. für eigene Builds). Die Signatur
   schützt Updates, weil das schon installierte Skript mit seinem eingebauten Schlüssel prüft. Den allerersten
   Aufruf von `bash <(wget …/install.sh)` schützt sie nicht: Skript und Schlüssel kommen dann aus derselben
   Quelle – wer sichergehen will, lädt `install.sh` herunter und prüft es vorher mit
@@ -3627,6 +4152,36 @@ stellt auch Caddyfile und Einstellungsdatei zurück, und Sicherungen sind versch
 - Wird ein AD-Konto aus den Panel-Gruppen entfernt oder im Verzeichnis gelöscht, verliert es spätestens nach
   30 Minuten Sitzungen und API-Tokens. Bei OAuth-Konten prüft das Panel die Gruppen nur bei der Anmeldung; ihre
   API-Tokens laufen deshalb nach höchstens 90 Tagen ab.
+
+**Geräte-Freigabe**
+- Freigegeben wird die **Adresse**, von der ein Gerät meldet, nicht das Gerät selbst. Alle Geräte hinter derselben
+  öffentlichen Adresse (NAT, VPN, Proxy, Gast-WLAN; bei IPv6 das ganze /64) gelten als freigegeben, solange ein
+  freigegebenes Gerät dort meldet. Das ist keine kryptografische Geräteidentität. Für sensible Anwendungen
+  „Gerät und Anmeldung“ wählen; der Modus „nur Gerät“ eignet sich für Netze, deren Adressen nur eigenen
+  Geräten gehören. Eine Bindung an Client-Zertifikate (mTLS) bzw. an einen Geräteschlüssel pro Anfrage ist für
+  eine spätere Version vorgesehen. Gruppen und Ablauf gelten seit v1.5.1 je Gerät: Mehrere Geräte hinter einer
+  Adresse leihen sich weder Gruppen noch Gültigkeit.
+
+**Firewall-Listen und Kampagnen**
+- Firewall-Listen sind eine abgeleitete Ansicht der Angreifer-Historie, keine versionierte Veröffentlichung:
+  Es gibt keine Freigabe von Änderungen (Diff/4-Augen), keine Quittung des Abnehmers und keine dauerhaft
+  gespeicherte letzte gültige Fassung im Panel. Die Firewall behält bei einem Fehler (503) ihre letzte Liste.
+  Vor dem produktiven Einsatz eine Liste zunächst nur beobachten (Vorschau, Abruf ohne Regel).
+- MikroTik und Windows tauschen die Einträge in zwei Schritten (erst neu anlegen, dann alt entfernen); ein
+  echter atomarer Tausch ist dort nicht möglich. nftables und ipset tauschen atomar.
+- Kampagnen gruppieren heuristisch (Angriff, Pfade, User-Agent, Netz, AS) und sind kein Nachweis eines
+  koordinierten Angriffs.
+- Ein Angriffsregel-Treffer (CVE-Name) heißt nur, dass die Anfrage zur Signatur passt – nicht, dass die
+  angegriffene Software verwundbar war. Je Anfrage wird nur die erste passende Regel gespeichert; der Body
+  wird nicht geprüft.
+
+**Panel**
+- Das Panel setzt keine globale Lese-/Schreibfrist (Long-Polls und Live-Ansichten laufen lange); Request-Bodys
+  müssen aber innerhalb von zwei Minuten vollständig ankommen, und JSON-Anfragen dürfen nach dem Wert keine
+  weiteren Daten enthalten. Direkt aus dem Internet erreichbar sollte das Panel trotzdem nicht sein – hinter
+  Caddy mit Policy bzw. nur im Managementnetz betreiben.
+- Hochverfügbarkeit des Panels gibt es nicht (eine SQLite-Datenbank, Zustand im Prozess). Ratelimits gelten je
+  Caddy-Instanz, nicht clusterweit.
 
 **Daten**
 - Eine unverschlüsselte Sicherung („Unverschlüsselt herunterladen“ oder `GET /api/backup`) enthält weiterhin alle
@@ -3666,6 +4221,9 @@ Sentinel vermerkt bei jedem Request, bei dem es eingreift, eine Aktion. Requests
 | `auth_token` | „Token ungültig“ | ja | Das Site-Zugriffstoken ist ungültig oder abgelaufen. | Anmeldung |
 | `waf_block` | „WAF blockiert“ | ja | Die Web Application Firewall hat blockiert. | WAF |
 | `waf_detect` | „WAF erkannt“ | nein | Die WAF hat Treffer gemeldet, aber nicht blockiert (Erkennungsmodus oder unter der Schwelle). | WAF |
+| `waf_error` | „WAF-Prüfung fehlgeschlagen“ | ja | Im Block-Modus ließ sich die Anfrage nicht vollständig prüfen (Body abgebrochen, Zwischenspeicher-Fehler) und wurde mit 400 abgelehnt. | WAF |
+| `stale_state` | „Kein/veralteter Zustand“ | ja | Der Agent hat noch keinen Stand vom Panel oder sein Stand ist älter als `max_state_age` (503). | vor allen Prüfungen |
+| `policy_missing` | „Policy fehlt“ | ja | Die in `sentinel <policy>` genannte Policy gibt es auf dieser Instanz nicht (503). | Policy-Wahl |
 | `test:<code>` | „Test: <Anzeige>“ | nein | Eine Regel im Testmodus hätte so entschieden; der Request wurde durchgelassen. | wie `<code>` |
 
 Die Prüfstufen sind in der Reihenfolge aufgeführt, in der Sentinel sie durchläuft (siehe Kapitel 5).
@@ -3691,6 +4249,8 @@ Unter systemd in `/etc/default/caddy-sentinel`, unter Docker im Abschnitt `envir
 | `SENTINEL_CADDY_DATA` | Vorgabe für das Caddy-Datenverzeichnis (Zertifikate, Interne CA). Ist es für das Panel nicht lesbar (Normalfall), kommen die öffentlichen Teile über den Agenten. Gesetzt zeigt der Update-Hinweis die Docker-Befehle | `/var/lib/caddy/.local/share/caddy` (Docker: `/caddy-data/caddy`, nicht eingehängt) |
 | `SENTINEL_UPDATE_CHECK` | `0` oder `false` schaltet die Suche nach neuen Releases ab | an |
 | `SENTINEL_DEBUG` (`-debug`) | ausführliches Log, wenn gesetzt | aus |
+| `SENTINEL_LOG_FORMAT` (`-log-format`) | `json`: eine JSON-Zeile je Ereignis (Felder `time`, `level`, `event`, `app` und die Werte des Ereignisses) für Grafana Loki, Graylog, Elasticsearch & Co.; `text` = bisheriges Format | `text` |
+| – (`-backup-db <datei>`) | schreibt eine konsistente Kopie der ganzen Datenbank (auch im laufenden Betrieb) und beendet sich; siehe 11.4 | – |
 | `SENTINEL_WEB_DIR` | Oberfläche aus diesem Verzeichnis statt der eingebauten Dateien laden (Anpassung, Entwicklung) | – |
 
 `caddy-sentinel -version` gibt die Version aus.

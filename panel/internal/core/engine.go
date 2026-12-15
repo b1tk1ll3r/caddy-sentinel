@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/b1tk1ll3r/caddy-sentinel/panel/internal/pwcheck"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -74,17 +75,36 @@ type Engine struct {
 
 	ruleMu sync.Mutex
 
-	feeds           *feedManager
-	mon             *monitorRunner
-	geo             atomic.Pointer[geoip.DB]
-	loops           sync.WaitGroup // background loops (Run), awaited on shutdown
-	rebuildMu       sync.Mutex
+	feeds         *feedManager
+	mon           *monitorRunner
+	geo           atomic.Pointer[geoip.DB]
+	loops         sync.WaitGroup // background loops (Run), awaited on shutdown
+	rebuildMu     sync.Mutex
+	rebuildRetry  atomic.Bool
+	stateBuildErr atomic.Pointer[buildFailure]
+	// exportGen: generation of the data the firewall lists are built from
+	// (bumped by every state rebuild and every list-relevant change)
+	exportGen atomic.Int64
+	// threat history writes (see flushThreatsNow)
+	thrMu           sync.Mutex
+	thrPending      []store.ThreatDelta
+	thrLost         atomic.Int64
+	infraSeen       sync.Map // instance address -> last written (unix)
 	challengeSecret string
 	sessKey         ed25519.PrivateKey // signs site-login sessions
 	actionSecret    string             // signs links in notifications (panel only)
 	idpRing         *idpKeyring        // OpenID Provider signing keys
 	idpMu           sync.RWMutex
 	idpCfg          *IdPConfig // cached "oidc" setting
+	devMu           sync.RWMutex
+	devCfg          *DeviceConfig // cached "devices" setting
+	devFail         *loginLimiter // failed device reports / registrations
+	devKick         chan struct{} // an address was approved: rebuild soon
+	devInState      atomic.Bool   // the state carries device addresses
+	devGen          atomic.Int64  // bumped after an address is approved (see DeviceState.Gen)
+	setMu           sync.RWMutex
+	thrCfg          *ThreatConfig   // cached "threats" setting
+	pwCfg           *pwcheck.Config // cached "passwords" setting
 
 	cfgMu sync.Mutex // serialises Caddyfile apply
 
@@ -122,7 +142,10 @@ func NewEngine(cfg Config, log *slog.Logger) (*Engine, error) {
 		stats:    newLiveStats(),
 		cmds:     newCmdHub(),
 		idpRing:  &idpKeyring{},
+		devFail:  &loginLimiter{m: map[string][]time.Time{}},
+		devKick:  make(chan struct{}, 1),
 	}
+	e.devGen.Store(time.Now().UnixNano()) // grows across restarts too
 	e.Live = newHub()
 	e.Notify = newNotifier(e)
 	if err := e.loadSettings(); err != nil {
@@ -159,7 +182,7 @@ func (e *Engine) Cfg() Config { return e.cfg }
 // Run starts background loops.
 func (e *Engine) Run(ctx context.Context) {
 	for _, f := range []func(context.Context){e.Notify.run, e.IDS.run, e.alerts.run, e.maintenanceLoop,
-		e.aggLoop, e.feeds.run, e.mon.run, e.certLoop, e.reportLoop} {
+		e.aggLoop, e.feeds.run, e.mon.run, e.certLoop, e.reportLoop, e.deviceLoop, e.threatLoop} {
 		e.loops.Add(1)
 		go func() {
 			defer e.loops.Done()
@@ -671,6 +694,13 @@ func (e *Engine) SavePolicy(p *PolicyDoc, rebuild bool) error {
 	if p.IP.Mode == "" {
 		p.IP.Mode = "off"
 	}
+	if !protocol.ValidDeviceMode(p.Devices.Mode) {
+		return fmt.Errorf("Geräte-Freigabe: unbekannter Modus %q", p.Devices.Mode)
+	}
+	p.Devices.Groups = cleanList(p.Devices.Groups)
+	if p.Devices.Mode == "" || len(p.Devices.Groups) == 0 {
+		p.Devices.Groups = nil
+	}
 	for _, sl := range []*[]string{&p.Hosts, &p.Rulesets, &p.DisabledGroups, &p.IP.Allow, &p.IP.Deny, &p.AllowedMethods, &p.BlockedUserAgents, &p.HoneypotPaths, &p.WAF.RemoveRules} {
 		if *sl == nil {
 			*sl = []string{}
@@ -878,6 +908,21 @@ func (e *Engine) PolicyWAF(p *PolicyDoc) (protocol.WAF, []string) {
 
 // BuildState renders the protocol state for the agents.
 func (e *Engine) BuildState() (*protocol.State, map[string][]string) {
+	st, errs, _ := e.buildState()
+	return st, errs
+}
+
+// buildState renders the state and reports read errors of the parts that
+// protect (bans, revocations, temporary lists, devices): a state missing
+// them must not be published (audit H-03) – the agents keep enforcing the
+// previous one.
+func (e *Engine) buildState() (*protocol.State, map[string][]string, error) {
+	var readErr error
+	fail := func(what string, err error) {
+		if err != nil && readErr == nil {
+			readErr = fmt.Errorf("%s: %w", what, err)
+		}
+	}
 	s := e.Settings()
 	st := &protocol.State{
 		Policies:      map[string]*protocol.Policy{},
@@ -898,21 +943,31 @@ func (e *Engine) BuildState() (*protocol.State, map[string][]string) {
 				st.NeverBan = append(st.NeverBan, t.Value)
 			}
 		}
+	} else {
+		fail("temporary global entries", err)
 	}
-	if rs, err := e.Store.RevokedSessions(); err == nil && len(rs) > 0 {
+	rs, err := e.Store.RevokedSessions()
+	fail("revoked sessions", err)
+	if len(rs) > 0 {
 		st.RevokedSessions = rs
 	}
-	if rv, err := e.Store.DirRevocations(); err == nil && len(rv) > 0 {
+	rv, err := e.Store.DirRevocations()
+	fail("directory revocations", err)
+	if len(rv) > 0 {
 		st.AuthRevoked = rv
 	}
 	st.AuthTokens = e.siteTokensForState()
 	st.AuthProviders = e.providersForState()
 	st.AuthSources = e.authSources()
-	if e.resetAvailable() {
-		for _, src := range st.AuthSources {
-			if src == "local" {
-				st.AuthFeatures = append(st.AuthFeatures, "reset")
-			}
+	for _, src := range st.AuthSources {
+		if src != "local" {
+			continue
+		}
+		if e.resetAvailable() {
+			st.AuthFeatures = append(st.AuthFeatures, "reset")
+		}
+		if e.magicAvailable() {
+			st.AuthFeatures = append(st.AuthFeatures, "magic")
 		}
 	}
 	if len(st.AuthProviders) > 0 {
@@ -921,8 +976,12 @@ func (e *Engine) BuildState() (*protocol.State, map[string][]string) {
 	if ic := e.idpConfig(); ic.Enabled && ic.host() != "" {
 		st.IdP = &protocol.IdPState{Host: ic.host()}
 	}
+	ds, err := e.deviceStateErr()
+	fail("devices", err)
+	st.Devices = ds
 	// temporary entries (with end date) join the regular lists
-	temp, _ := e.Store.TempEntries("")
+	temp, err := e.Store.TempEntries("")
+	fail("temporary entries", err)
 	polTemp := map[string][]store.TempEntry{}
 	for _, t := range temp {
 		switch {
@@ -962,12 +1021,25 @@ func (e *Engine) BuildState() (*protocol.State, map[string][]string) {
 		}
 	}
 	bans, err := e.Store.ActiveBans()
-	if err == nil {
-		for _, b := range bans {
-			st.Bans = append(st.Bans, protocol.Ban{IP: b.IP, Until: b.Until, Reason: b.Reason, Inst: b.Inst})
-		}
+	fail("bans", err)
+	for _, b := range bans {
+		st.Bans = append(st.Bans, protocol.Ban{IP: b.IP, Until: b.Until, Reason: b.Reason, Inst: b.Inst})
 	}
-	return st, errs
+	return st, errs, readErr
+}
+
+// buildFailure: the last state rebuild that was not published.
+type buildFailure struct {
+	err string
+	at  int64
+}
+
+// StateBuildError reports a pending rebuild failure ("" if none).
+func (e *Engine) StateBuildError() (string, int64) {
+	if f := e.stateBuildErr.Load(); f != nil {
+		return f.err, f.at
+	}
+	return "", 0
 }
 
 // Rebuild recomputes the agent state and wakes long-polling agents.
@@ -976,7 +1048,20 @@ func (e *Engine) Rebuild(reason string) {
 	// newer data (e.g. a ban the IDS just stored) and publishes last.
 	e.rebuildMu.Lock()
 	defer e.rebuildMu.Unlock()
-	st, errs := e.BuildState()
+	st, errs, err := e.buildState()
+	if err != nil {
+		// keep the last good state; try again shortly
+		e.stateBuildErr.Store(&buildFailure{err: err.Error(), at: time.Now().Unix()})
+		e.log.Error("state not published: reading protective data failed", "reason", reason, "err", err)
+		if e.rebuildRetry.CompareAndSwap(false, true) {
+			time.AfterFunc(10*time.Second, func() {
+				e.rebuildRetry.Store(false)
+				e.Rebuild("retry after read error")
+			})
+		}
+		return
+	}
+	e.stateBuildErr.Store(nil)
 	e.stateMu.Lock()
 	v := time.Now().UnixMilli()
 	if v <= e.version {
@@ -995,6 +1080,7 @@ func (e *Engine) Rebuild(reason string) {
 	close(e.changed)
 	e.changed = make(chan struct{})
 	e.stateMu.Unlock()
+	e.exportGen.Add(1)
 	e.log.Debug("state rebuilt", "reason", reason, "version", v)
 }
 

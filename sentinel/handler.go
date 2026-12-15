@@ -33,8 +33,12 @@ func init() {
 // Without an argument the policy is chosen by the request host (as
 // configured in the panel), falling back to the default policy.
 type Handler struct {
-	// Policy forces a specific policy ID.
+	// Policy forces a specific policy ID. If the state does not contain
+	// it (deleted, or limited to other instances), requests are refused
+	// with 503 instead of falling back to another policy (audit H-04).
 	Policy string `json:"policy,omitempty"`
+	// MaxStateAge overrides the global max_state_age for this site.
+	MaxStateAge caddy.Duration `json:"max_state_age,omitempty"`
 
 	core *core
 	log  *zap.Logger
@@ -69,6 +73,7 @@ type reqInfo struct {
 	secRel bool
 	html   bool        // browser navigation: answer blocks with an HTML page
 	wafTx  *wafconf.Tx // open WAF transaction for response inspection
+	device string      // approved device the request came from (device approval)
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
@@ -101,6 +106,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		UA:      truncate(r.UserAgent(), 256),
 		Referer: truncate(refererFor(r.Referer()), 256),
 		Proto:   r.Proto,
+		TLS:     protocol.TLSLabel(r.TLS),
 	}
 	switch la := r.Context().Value(http.LocalAddrContextKey).(type) {
 	case *net.TCPAddr:
@@ -111,10 +117,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 
 	st := c.state.Load()
 	if st == nil {
-		if c.failClosed {
-			return h.finish(w, info, http.StatusServiceUnavailable, "", "sentinel has no state yet", 0)
+		if c.failClosed.Load() && !isACME(r.URL.Path) {
+			info.rec.Why = "Sentinel hat noch keinen Zustand vom Panel (fail closed)"
+			return h.finish(w, info, http.StatusServiceUnavailable, protocol.ActionStale, "sentinel has no state yet", 0)
 		}
 		return h.passThrough(w, r, next, info)
+	}
+	if maxAge := h.maxStateAge(); maxAge > 0 && !isACME(r.URL.Path) {
+		if age := c.stateAge(start); age > maxAge {
+			info.rec.Why = fmt.Sprintf("Zustand veraltet: Panel seit %s nicht erreicht (Grenze %s)", age.Round(time.Second), maxAge)
+			return h.finish(w, info, http.StatusServiceUnavailable, protocol.ActionStale, "sentinel state is stale", 0)
+		}
 	}
 	if st.raw.Telemetry.ReportQuery {
 		info.rec.Query = truncate(protocol.RedactQuery(r.URL.Path, r.URL.RawQuery), 512)
@@ -136,9 +149,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	}
 
 	pol := st.policyFor(host, h.Policy)
+	if h.Policy != "" && pol == nil && !isACME(r.URL.Path) {
+		// explicit policy missing: never silently fall back to a weaker one
+		info.rec.Policy = h.Policy
+		info.rec.Why = "Policy „" + truncate(h.Policy, 64) + "“ fehlt im Zustand dieser Instanz"
+		return h.finish(w, info, http.StatusServiceUnavailable, protocol.ActionPolicyMissing, "sentinel policy missing", 0)
+	}
 	info.policy = pol
 	if pol != nil {
 		info.rec.Policy = pol.p.ID
+	}
+
+	// device reports: on every Sentinel site, also from trusted networks
+	// (the device approval is about the address the report comes from)
+	if r.URL.Path == protocol.DevicePath {
+		if b, ok := st.banned(addr, start.Unix()); ok {
+			return h.block(w, info, pol, protocol.ActionBanned, b.Reason, http.StatusForbidden)
+		}
+		return h.serveDevice(w, r, info, st, addr)
 	}
 
 	// trusted sources bypass everything – except Sentinel's own pages:
@@ -284,6 +312,29 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 				return h.block(w, info, pol, protocol.ActionIPDeny, "not in allow list", http.StatusForbidden)
 			}
 			testMark(protocol.ActionIPDeny, "not in allow list", "")
+		}
+	}
+	// device approval: only addresses of approved devices (instead of, in
+	// addition to or as an alternative to the login). Machine endpoints of
+	// the OpenID Provider stay reachable for the applications' servers.
+	deviceLogin := false
+	if dm := p.Devices.Mode; dm != protocol.DeviceModeOff && !allow && !isACME(r.URL.Path) && !pathExempt(pol.authExempt, r.URL.Path) &&
+		!(isOIDCRequest(st, host, r.URL.Path) && r.URL.Path != protocol.OIDCAuthorize && r.URL.Path != protocol.OIDCLogout) {
+		dev, ok := c.deviceFor(st, addr, p.Devices.Groups, now)
+		switch {
+		case ok:
+			// a path rule with its own login requirement (groups, users,
+			// second factor, explicit login) still asks for the login
+			deviceLogin = (dm == protocol.DeviceModeOnly || dm == protocol.DeviceModeOr) &&
+				(pr == nil || (pr.Auth != "on" && len(pr.AuthGroups) == 0 && len(pr.AuthUsers) == 0 && pr.TOTP != "on"))
+			info.device = dev.name()
+		case dm == protocol.DeviceModeOr && protocol.EffectiveAuth(p.Auth, pr).Enabled:
+			// the login decides (without a login the device is required)
+		case p.Test.IP:
+			testMark(protocol.ActionDevice, "", "kein freigegebenes Gerät")
+		default:
+			info.rec.Why = "Adresse keines freigegebenen Geräts"
+			return h.block(w, info, pol, protocol.ActionDevice, "device not approved", http.StatusForbidden)
 		}
 	}
 	// geo and threat-intelligence feeds
@@ -533,10 +584,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 			return h.serveAuth(w, r, info, st, pol, addr)
 		}
 	}
-	if eff := protocol.EffectiveAuth(p.Auth, pr); eff.Enabled && !apiKeyOK {
+	if eff := protocol.EffectiveAuth(p.Auth, pr); eff.Enabled && !apiKeyOK && !deviceLogin {
 		if handled, err := h.authGate(w, r, info, st, pol, addr, eff); handled {
 			return err
 		}
+	}
+	if deviceLogin && info.rec.User == "" && info.device != "" {
+		info.rec.User = "Gerät " + truncate(info.device, 80)
 	}
 
 	// WAF
@@ -550,8 +604,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	if pol.waf != nil && (wafMode == "detect" || wafMode == "block") {
 		res, tx, err := wafconf.InspectKeep(pol.waf, r, addr.String(), p.WAF.InspectResponse)
 		info.wafTx = tx
-		if err != nil {
+		if err != nil && !res.Interrupted {
+			// the request could not be inspected completely (body read or
+			// spool error): in block mode it is never passed on unchecked
+			// (audit H-05); detect mode reports it
 			h.log.Debug("sentinel: waf inspection error", zap.Error(err))
+			info.rec.Why = "WAF-Prüfung fehlgeschlagen: " + truncate(err.Error(), 120)
+			info.secRel = true
+			if wafMode == "block" {
+				if tx != nil {
+					tx.Close()
+					info.wafTx = nil
+				}
+				return h.finish(w, info, http.StatusBadRequest, protocol.ActionWAFError, "request could not be inspected", 0)
+			}
 		}
 		if len(res.Hits) > 0 {
 			info.rec.Hits = res.Hits
@@ -581,6 +647,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		applySecurityHeaders(w.Header(), p.SecurityHeaders, isSecure(r))
 	}
 	return h.passThrough(w, r, next, info)
+}
+
+func (h *Handler) maxStateAge() time.Duration {
+	if h.MaxStateAge > 0 {
+		return time.Duration(h.MaxStateAge)
+	}
+	return time.Duration(h.core.maxStateAge.Load())
 }
 
 func (h *Handler) passThrough(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler, info *reqInfo) error {
@@ -717,6 +790,14 @@ func blockPage(status int, action, msg, ref string, at time.Time) []byte {
 		title, hint = "Anfrage zu groß", "Die gesendeten Daten überschreiten die erlaubte Größe."
 	case protocol.ActionAPIKey, protocol.ActionAuth, protocol.ActionToken:
 		title, hint = "Anmeldung erforderlich", "Für diesen Bereich ist eine Anmeldung bzw. ein Zugangsschlüssel nötig."
+	case protocol.ActionStale, protocol.ActionPolicyMissing:
+		title, hint = "Vorübergehend nicht verfügbar", "Der Schutzdienst dieser Seite ist gerade nicht einsatzbereit. Bitte versuche es in einigen Minuten erneut."
+		msg = ""
+	case protocol.ActionWAFError:
+		title, hint = "Anfrage nicht prüfbar", "Die Anfrage konnte nicht vollständig geprüft werden und wurde deshalb abgelehnt. Bitte erneut versuchen."
+		msg = ""
+	case protocol.ActionDevice:
+		title, hint = "Gerät nicht freigegeben", "Diese Seite ist nur von freigegebenen Geräten erreichbar. Läuft der Sentinel-Geräte-Client auf deinem Gerät? Nach dem Start oder einem Netzwechsel kann die Freigabe bis zu einer Minute dauern."
 	}
 	if msg != "" && msg != "Forbidden" && action != protocol.ActionRateLimit && action != protocol.ActionRateBan && action != protocol.ActionBotLimit {
 		hint = msg

@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -130,6 +132,41 @@ CREATE TABLE IF NOT EXISTS rollups (
 );
 CREATE INDEX IF NOT EXISTS rollups_host ON rollups(host, minute);
 `
+
+// BackupDB writes a consistent copy of the database of dir to dst (SQLite
+// VACUUM INTO: an online snapshot, also while the panel runs). It is the
+// full state – history, bans, users, tokens, audit – unlike the
+// configuration export of the interface (audit M-12).
+func BackupDB(dir, dst string) error {
+	if _, err := os.Stat(dst); err == nil {
+		return fmt.Errorf("%s existiert bereits", dst)
+	}
+	src := filepath.Join(dir, "sentinel.db")
+	if _, err := os.Stat(src); err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite3", "file:"+src+"?mode=ro&_busy_timeout=10000")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	// the copy holds secrets (hashes, keys): only the owner reads it
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	if _, err := db.Exec(`VACUUM INTO ?`, dst); err != nil {
+		return err
+	}
+	var res string
+	chk, err := sql.Open("sqlite3", "file:"+dst+"?mode=ro")
+	if err != nil {
+		return err
+	}
+	defer chk.Close()
+	if err := chk.QueryRow(`PRAGMA integrity_check`).Scan(&res); err != nil || res != "ok" {
+		return fmt.Errorf("Prüfung der Kopie fehlgeschlagen: %v %s", err, res)
+	}
+	return nil
+}
 
 func Open(dir string) (*Store, error) {
 	dsn := "file:" + filepath.Join(dir, "sentinel.db") + "?_journal_mode=WAL&_busy_timeout=10000&_synchronous=NORMAL&_foreign_keys=on"
@@ -426,15 +463,25 @@ type Ban struct {
 // active ban for all instances; bans for two different instances add up
 // to a ban for all.
 func (s *Store) PutBan(b Ban) error {
+	return s.PutBans([]Ban{b})
+}
+
+// PutBans stores several bans in one transaction: all or none.
+func (s *Store) PutBans(bs []Ban) error {
 	return s.Tx(context.Background(), func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`INSERT INTO bans(ip,reason,source,created,until,score,note,author,inst) VALUES(?,?,?,?,?,?,?,?,?)
+		now := time.Now().Unix()
+		for _, b := range bs {
+			if _, err := tx.Exec(`INSERT INTO bans(ip,reason,source,created,until,score,note,author,inst) VALUES(?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(ip) DO UPDATE SET reason=excluded.reason,source=excluded.source,created=excluded.created,until=excluded.until,score=excluded.score,note=excluded.note,author=excluded.author,
 			inst=CASE WHEN bans.until<>0 AND bans.until<=? THEN excluded.inst WHEN bans.inst=excluded.inst THEN excluded.inst ELSE '' END`,
-			b.IP, b.Reason, b.Source, b.Created, b.Until, b.Score, b.Note, b.Author, b.Inst, time.Now().Unix()); err != nil {
-			return err
+				b.IP, b.Reason, b.Source, b.Created, b.Until, b.Score, b.Note, b.Author, b.Inst, now); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO offenders(ip,bans,last_ban) VALUES(?,1,?) ON CONFLICT(ip) DO UPDATE SET bans=bans+1,last_ban=excluded.last_ban`, b.IP, b.Created); err != nil {
+				return err
+			}
 		}
-		_, err := tx.Exec(`INSERT INTO offenders(ip,bans,last_ban) VALUES(?,1,?) ON CONFLICT(ip) DO UPDATE SET bans=bans+1,last_ban=excluded.last_ban`, b.IP, b.Created)
-		return err
+		return nil
 	})
 }
 
@@ -655,6 +702,7 @@ func (s *Store) Prune(requestHours, eventDays, rollupDays int) error {
 		if _, err := s.Exec(`DELETE FROM rollups WHERE minute<?`, now.AddDate(0, 0, -rollupDays).Unix()/60); err != nil {
 			return err
 		}
+		_, _ = s.Exec(`DELETE FROM tls_stats WHERE day<?`, now.AddDate(0, 0, -rollupDays).Unix()/86400)
 	}
 	_, _ = s.Exec(`DELETE FROM sessions WHERE expires<?`, now.Unix())
 	s.pruneRevokedSessions()

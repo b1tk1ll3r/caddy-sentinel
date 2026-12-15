@@ -226,6 +226,23 @@ export async function render(root, [id], scope, q) {
             myIP ? el('a', { href: '#', onclick: (e) => { e.preventDefault(); if (!p.maintenance_allow.includes(myIP)) p.maintenance_allow.push(myIP); markDirty(); general(); } }, 'Meine IP (' + myIP + ') eintragen') : null)))));
   }
 
+  function devicePanel() {
+    p.devices ??= { mode: '', groups: [] };
+    p.devices.groups ??= [];
+    const d = p.devices;
+    const hint = {
+      '': 'Keine Geräteprüfung.',
+      only: 'Nur Adressen freigegebener Geräte kommen hinein; die Anmeldung entfällt für sie. Pfad-Regeln mit eigener Anmeldung (Gruppen, 2FA, „Anmeldung an“) verlangen sie trotzdem.',
+      and: 'Nur von freigegebenen Geräten – und zusätzlich mit Anmeldung (falls eingeschaltet).',
+      or: 'Freigegebene Geräte kommen ohne Anmeldung hinein, alle anderen melden sich an. Ohne eingeschaltete Anmeldung wirkt das wie „nur Gerät“.',
+    }[d.mode || ''];
+    return panel('Geräte-Freigabe', el('div.fields', null,
+      el('div.field.wide', null, el('span', null, 'Modus'), seg([['', 'aus'], ['only', 'nur Gerät', 'warn'], ['and', 'Gerät und Anmeldung', 'warn'], ['or', 'Gerät oder Anmeldung']], d.mode || '', (v) => { d.mode = v; markDirty(); access(); }),
+        el('small', null, hint, ' Die Geräte und der Client (sentinel-device) werden unter ', el('a', { href: '#/access?tab=devices' }, 'Site-Login & Konten › Geräte'), ' verwaltet. Testmodus: der Schalter der IP-Regeln gilt auch hier.'),
+        (d.mode === 'only' || d.mode === 'or') ? el('div.callout.warn', { style: { marginTop: '6px' } }, el('b', null, 'Freigegeben wird die Adresse, nicht das Gerät: '), 'Alle Geräte hinter derselben öffentlichen Adresse (NAT, VPN, Proxy, Gast-WLAN) kommen mit hinein, solange ein freigegebenes Gerät dort meldet. Für sensible Anwendungen „Gerät und Anmeldung“ wählen.') : null),
+      d.mode ? field('Nur Geräte dieser Gruppen', linesInput(d.groups, (v) => { d.groups = v; markDirty(); }, { rows: 2, placeholder: 'leer = alle freigegebenen Geräte' }), 'Gruppen werden beim Gerät festgelegt.') : null));
+  }
+
   function access() {
     const polById = Object.fromEntries(policies.map(x => [x.id, x.name]));
     const temp = tempPanelBody(p.id, polById);
@@ -235,6 +252,7 @@ export async function render(root, [id], scope, q) {
         el('div.field.wide', null, el('span', null, 'Modus'), seg([['off', 'Alle zulassen (außer Sperrliste)'], ['allowlist', 'Nur Freigabeliste zulassen', 'warn']], p.ip.mode, (v) => { p.ip.mode = v; markDirty(); })),
         field('Freigabeliste', linesInput(p.ip.allow, (v) => { p.ip.allow = v; markDirty(); }, { placeholder: '192.168.0.0/16\n2001:db8::/32' }), 'Nur im Modus „Nur Freigabeliste“ wirksam.'),
         field('Sperrliste', linesInput(p.ip.deny, (v) => { p.ip.deny = v; markDirty(); }, { placeholder: '203.0.113.0/24' }), 'Gilt nur für diese Policy. Globale Sperren unter Sicherheit.'))),
+      devicePanel(),
       panel('Methoden & Clients', el('div.fields', null,
         testToggle('filters', 'Methoden, User-Agents, Honeypots und Body-Größe'),
         el('div.field.wide', null, el('span', null, 'Erlaubte Methoden'), el('div.chips', null, METHODS.map(m => {
@@ -367,6 +385,9 @@ export async function render(root, [id], scope, q) {
         el('div.fields', null,
           el('div.field', null, el('span', null, 'Anmeldung'), toggle(a.enabled, (v) => { a.enabled = v; markDirty(); drawTab(); }, a.enabled ? 'Login erforderlich' : 'aus')),
           el('div.field', null, el('span', null, 'Zweiter Faktor'), toggle(a.require_totp, (v) => { a.require_totp = v; markDirty(); }, 'TOTP verlangen (Authenticator-App)'), el('small', null, 'Anbieter mit „MFA beim Anbieter“ zählen als zwei Faktoren; Zugriffstokens ersetzen Login und Code.')),
+          (!a.sources.length || a.sources.includes('local')) ? el('div.field', null, el('span', null, 'Per E-Mail anmelden'),
+            toggle(!a.no_magic_link, (v) => { a.no_magic_link = !v; markDirty(); }, 'Link/Code per E-Mail statt Passwort anbieten'),
+            el('small', null, (settings.settings.self_service?.magic_link ? 'Für Zugangskonten mit E-Mail-Adresse. Hat ein Konto einen zweiten Faktor, wird er trotzdem verlangt.' : 'Ist unter Site-Login & Konten › Self-Service noch ausgeschaltet – dann erscheint die Option nirgends.') + ' ', el('a', { href: '#/access?tab=selfservice' }, 'Einstellung'))) : null,
           field('Sitzungsdauer (Stunden)', el('input', { type: 'number', min: 1, max: 2160, value: a.session_hours || 12, oninput: (e) => { a.session_hours = +e.target.value; markDirty(); } }), 'Danach ist eine neue Anmeldung nötig.'),
           field('Titel der Login-Seite', el('input', { value: a.title || '', placeholder: hostHint, oninput: (e) => { a.title = e.target.value; markDirty(); } })),
           el('div.field.wide', null, el('span', null, 'Erlaubte Gruppen'), linesInput(a.allowed_groups, (v) => { a.allowed_groups = v; markDirty(); }, { rows: 3, placeholder: 'Wiki-Benutzer\nCN=IT-Admins,OU=Gruppen,DC=firma,DC=local' }),
@@ -684,7 +705,7 @@ function ruleSummary(r) {
 function wafLabel(m) { return { off: 'WAF aus', detect: 'WAF erkennt', block: 'WAF blockiert' }[m] || m; }
 
 function signalLabel(s) {
-  return { geo_block: 'Geo-Sperre', feed_block: 'Threat-Feed-Block', challenge: 'Challenge ausgeliefert', waf_block: 'WAF-Block', waf_detect: 'WAF-Treffer (je 5 Score)', honeypot: 'Honeypot', not_found: '404', auth_fail: '401/403 / Login fehlgeschlagen', path_block: 'Pfad-Sperre (Regel)', bad_request: '400', scanner_ua: 'Scanner-Tool', rate_limit: 'Ratelimit', user_agent: 'Gesperrter UA', method: 'Unerlaubte Methode', ip_deny: 'IP-Sperrliste', burst: 'Request-Burst', body_limit: 'Body zu groß', bot_fake: 'Gefälschter Suchmaschinen-Bot', bot: 'Crawler gesperrt/gebremst' }[s] || s;
+  return { geo_block: 'Geo-Sperre', feed_block: 'Threat-Feed-Block', challenge: 'Challenge ausgeliefert', waf_block: 'WAF-Block', waf_detect: 'WAF-Treffer (je 5 Score)', honeypot: 'Honeypot', not_found: '404', auth_fail: '401/403 / Login fehlgeschlagen', path_block: 'Pfad-Sperre (Regel)', bad_request: '400', scanner_ua: 'Scanner-Tool', rate_limit: 'Ratelimit', user_agent: 'Gesperrter UA', method: 'Unerlaubte Methode', ip_deny: 'IP-Sperrliste', burst: 'Request-Burst', body_limit: 'Body zu groß', bot_fake: 'Gefälschter Suchmaschinen-Bot', bot: 'Crawler gesperrt/gebremst', web_exploit: 'Exploit-Versuch (Angriffsregel)', web_probe: 'Suche nach sensiblen Dateien (Angriffsregel)' }[s] || s;
 }
 
 function excludeFlow(root, policies, ruleId, def) {

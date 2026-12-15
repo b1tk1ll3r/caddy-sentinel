@@ -116,7 +116,44 @@ func (w *Workspace) resolve(rel string) (string, error) {
 	if !isConfigFile(filepath.Base(clean)) && filepath.Join(w.Dir, clean) != w.Main {
 		return "", fmt.Errorf("nur Caddyfile/*.caddy/*.conf-Dateien sind erlaubt")
 	}
-	return filepath.Join(w.Dir, clean), nil
+	p := filepath.Join(w.Dir, clean)
+	// symbolic links must not lead out of the workspace (audit M-14) – the
+	// main Caddyfile is the configured path and may be a link itself
+	if p != w.Main {
+		if err := w.insideReal(p); err != nil {
+			return "", err
+		}
+	}
+	return p, nil
+}
+
+// insideReal checks that p, after resolving symbolic links of the path
+// and of the file itself, still lies in the workspace directory. For a
+// path that does not exist yet the deepest existing parent is checked.
+func (w *Workspace) insideReal(p string) error {
+	root, err := filepath.EvalSymlinks(w.Dir)
+	if err != nil {
+		return err
+	}
+	cur := p
+	for {
+		real, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			rel, err := filepath.Rel(root, real)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+				return fmt.Errorf("Pfad führt über einen symbolischen Link aus dem Konfigurationsverzeichnis")
+			}
+			return nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+	}
 }
 
 func (w *Workspace) Read(rel string) (string, error) {
@@ -150,18 +187,93 @@ func (w *Workspace) Snapshot() (map[string]string, error) {
 	return out, nil
 }
 
-// Write writes files atomically (keeping file mode where possible).
+// Write writes files: first every new content to a temporary file next to
+// its target, then all of them are renamed into place – an error while
+// writing leaves every file unchanged (audit M-14). Files in directories
+// Sentinel cannot write to are written in place last.
 func (w *Workspace) Write(files map[string]string) error {
+	type pending struct {
+		rel, path, tmp string
+		data           []byte
+	}
+	var ps []pending
+	cleanup := func() {
+		for _, x := range ps {
+			if x.tmp != "" {
+				_ = os.Remove(x.tmp)
+			}
+		}
+	}
 	for rel, content := range files {
 		p, err := w.resolve(rel)
 		if err != nil {
+			cleanup()
 			return fmt.Errorf("%s: %w", rel, err)
 		}
-		if err := atomicWrite(p, []byte(content)); err != nil {
+		tmp, err := prepareWrite(p, []byte(content))
+		if err != nil {
+			cleanup()
 			return fmt.Errorf("%s: %w", rel, err)
+		}
+		ps = append(ps, pending{rel: rel, path: p, tmp: tmp, data: []byte(content)})
+	}
+	for i, x := range ps {
+		if x.tmp == "" {
+			continue
+		}
+		if err := os.Rename(x.tmp, x.path); err != nil {
+			for _, y := range ps[i:] {
+				if y.tmp != "" {
+					_ = os.Remove(y.tmp)
+				}
+			}
+			return fmt.Errorf("%s: %w", x.rel, err)
+		}
+	}
+	for _, x := range ps {
+		if x.tmp == "" {
+			if err := atomicWrite(x.path, x.data); err != nil {
+				return fmt.Errorf("%s: %w", x.rel, err)
+			}
 		}
 	}
 	return nil
+}
+
+// prepareWrite writes data to a temporary file next to p (same mode as p)
+// and returns its name; "" if the directory is not writable (the caller
+// then writes in place).
+func prepareWrite(p string, data []byte) (string, error) {
+	mode := os.FileMode(0o644)
+	if st, err := os.Stat(p); err == nil {
+		mode = st.Mode().Perm()
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(filepath.Dir(p), "."+filepath.Base(p)+".sentinel-tmp-*")
+	if err != nil {
+		if st, lerr := os.Lstat(p); lerr == nil && !st.Mode().IsRegular() {
+			return "", errors.New(p + ": keine reguläre Datei")
+		}
+		return "", nil
+	}
+	tmp := f.Name()
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(tmp, mode)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return tmp, nil
 }
 
 // Delete removes a workspace file (never the main Caddyfile).

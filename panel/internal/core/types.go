@@ -220,7 +220,7 @@ type Webhook struct {
 var SignalNames = []string{
 	"waf_block", "waf_detect", "honeypot", "not_found", "auth_fail", "path_block", "bad_request",
 	"scanner_ua", "rate_limit", "user_agent", "method", "ip_deny", "burst", "body_limit",
-	"geo_block", "feed_block", "challenge", "bot_fake", "bot",
+	"geo_block", "feed_block", "challenge", "bot_fake", "bot", "web_exploit", "web_probe",
 }
 
 func DefaultSettings() Settings {
@@ -292,6 +292,8 @@ func DefaultWeights() map[string]float64 {
 		"challenge":   1,
 		"bot_fake":    40,
 		"bot":         0,
+		"web_exploit": 40,
+		"web_probe":   15,
 	}
 }
 

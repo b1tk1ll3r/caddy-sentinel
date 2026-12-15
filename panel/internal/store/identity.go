@@ -145,6 +145,23 @@ CREATE TABLE IF NOT EXISTS pw_resets (
 	expires  INTEGER NOT NULL,
 	used     INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS magic_links (
+	hash      TEXT PRIMARY KEY,
+	ticket    TEXT NOT NULL UNIQUE,
+	code_hash TEXT NOT NULL,
+	tries     INTEGER NOT NULL DEFAULT 0,
+	username  TEXT NOT NULL,
+	host      TEXT NOT NULL,
+	policy    TEXT NOT NULL,
+	rule      TEXT NOT NULL DEFAULT '',
+	rd        TEXT NOT NULL DEFAULT '',
+	ip        TEXT NOT NULL DEFAULT '',
+	ua        TEXT NOT NULL DEFAULT '',
+	created   INTEGER NOT NULL,
+	expires   INTEGER NOT NULL,
+	used      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS magic_links_user ON magic_links(username, created);
 CREATE INDEX IF NOT EXISTS access_log_ip ON access_log(ip, ts);
 CREATE INDEX IF NOT EXISTS requests_ip ON requests(ip, ts);
 `)
@@ -323,6 +340,99 @@ func (s *Store) RecentPWResets(name string, since int64) int {
 	var n int
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM pw_resets WHERE username=? AND created>=?`, strings.ToLower(name), since).Scan(&n)
 	return n
+}
+
+// MagicLink is a pending sign-in by e-mail: Hash identifies the link,
+// Ticket the waiting page that accepts the code from the mail.
+type MagicLink struct {
+	Hash     string
+	Ticket   string
+	CodeHash string
+	Tries    int
+	Username string
+	Host     string
+	Policy   string
+	Rule     string
+	RD       string
+	IP       string
+	UA       string
+	Created  int64
+	Expires  int64
+}
+
+// MaxMagicCodeTries: wrong codes before a pending sign-in is void.
+const MaxMagicCodeTries = 5
+
+// CreateMagicLink stores a pending e-mail sign-in and drops old ones.
+func (s *Store) CreateMagicLink(m MagicLink) error {
+	now := time.Now().Unix()
+	_, _ = s.Exec(`DELETE FROM magic_links WHERE expires<?`, now-86400)
+	_, err := s.Exec(`INSERT INTO magic_links(hash,ticket,code_hash,username,host,policy,rule,rd,ip,ua,created,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		m.Hash, m.Ticket, m.CodeHash, strings.ToLower(m.Username), m.Host, m.Policy, m.Rule, m.RD, m.IP, m.UA, now, m.Expires)
+	return err
+}
+
+const magicCols = `hash,ticket,code_hash,tries,username,host,policy,rule,rd,ip,ua,created,expires`
+
+func scanMagic(row interface{ Scan(...any) error }) (*MagicLink, error) {
+	var m MagicLink
+	err := row.Scan(&m.Hash, &m.Ticket, &m.CodeHash, &m.Tries, &m.Username, &m.Host, &m.Policy, &m.Rule, &m.RD, &m.IP, &m.UA, &m.Created, &m.Expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &m, err
+}
+
+// MagicLinkByHash returns an open (unused, unexpired) e-mail sign-in by
+// its link.
+func (s *Store) MagicLinkByHash(hash string) (*MagicLink, error) {
+	return scanMagic(s.DB.QueryRow(`SELECT `+magicCols+` FROM magic_links WHERE hash=? AND used=0 AND expires>? AND tries<?`, hash, time.Now().Unix(), MaxMagicCodeTries))
+}
+
+// MagicLinkByTicket returns an open e-mail sign-in by its waiting page.
+func (s *Store) MagicLinkByTicket(ticket string) (*MagicLink, error) {
+	return scanMagic(s.DB.QueryRow(`SELECT `+magicCols+` FROM magic_links WHERE ticket=? AND used=0 AND expires>? AND tries<?`, ticket, time.Now().Unix(), MaxMagicCodeTries))
+}
+
+// MagicCodeTry counts a code attempt; false once the limit is reached.
+func (s *Store) MagicCodeTry(hash string) (int, bool) {
+	res, err := s.Exec(`UPDATE magic_links SET tries=tries+1 WHERE hash=? AND used=0 AND tries<?`, hash, MaxMagicCodeTries)
+	if err != nil {
+		return 0, false
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return 0, false
+	}
+	var t int
+	_ = s.DB.QueryRow(`SELECT tries FROM magic_links WHERE hash=?`, hash).Scan(&t)
+	return t, true
+}
+
+// UseMagicLink redeems a pending sign-in exactly once; the other open
+// sign-ins of the account become void as well.
+func (s *Store) UseMagicLink(hash string) (bool, error) {
+	res, err := s.Exec(`UPDATE magic_links SET used=1 WHERE hash=? AND used=0 AND expires>? AND tries<?`, hash, time.Now().Unix(), MaxMagicCodeTries)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 1 {
+		_, _ = s.Exec(`UPDATE magic_links SET used=1 WHERE username=(SELECT username FROM magic_links WHERE hash=?)`, hash)
+	}
+	return n == 1, nil
+}
+
+// RecentMagicLinks counts e-mail sign-ins requested for a user since t.
+func (s *Store) RecentMagicLinks(name string, since int64) int {
+	var n int
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM magic_links WHERE username=? AND created>=?`, strings.ToLower(name), since).Scan(&n)
+	return n
+}
+
+// RevokeMagicLinks voids every open e-mail sign-in of an account (account
+// disabled, e-mail address changed, "sign out everywhere").
+func (s *Store) RevokeMagicLinks(name string) {
+	_, _ = s.Exec(`UPDATE magic_links SET used=1 WHERE username=? AND used=0`, strings.ToLower(name))
 }
 
 // UpsertExternalUser stores an account that signed in via OAuth2/OIDC.

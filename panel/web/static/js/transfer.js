@@ -4,7 +4,7 @@ import { el, mount, post, modal, toast, errToast, can } from './ui.js';
 export function openTransfer(src, policies) {
   const others = policies.filter(p => p.id !== src.id);
   if (!others.length) { toast('Es gibt keine weitere Policy', 'info'); return; }
-  const SECTIONS = [['ip', 'IP-Listen'], ['geo', 'Geo & Threat-Feeds'], ['filters', 'Filter'], ['bots', 'Bots & Crawler'], ['ratelimits', 'Ratelimits'], ['pathrules', 'Pfad-Regeln'],
+  const SECTIONS = [['ip', 'IP-Listen'], ['devices', 'Geräte-Freigabe'], ['geo', 'Geo & Threat-Feeds'], ['filters', 'Filter'], ['bots', 'Bots & Crawler'], ['ratelimits', 'Ratelimits'], ['pathrules', 'Pfad-Regeln'],
     ['waf', 'WAF'], ['challenge', 'Bot-Challenge'], ['auth', 'Anmeldung'], ['headers', 'Sicherheits-Header'], ['block', 'Sperrseite'], ['ids', 'IDS-Anpassungen'], ['maintenance', 'Wartungsmodus']];
   const sel = new Set(), targets = new Set();
   const preview = el('div');

@@ -3,6 +3,7 @@ package sentinel
 import (
 	"encoding/json"
 
+	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
@@ -19,7 +20,8 @@ func init() {
 //
 //	sentinel [<policy>]
 //	sentinel {
-//	    policy <id>
+//	    policy        <id>
+//	    max_state_age <duration>
 //	}
 func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	d.Next() // directive name
@@ -36,6 +38,15 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.ArgErr()
 			}
 			h.Policy = d.Val()
+		case "max_state_age":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil || dur < 0 {
+				return d.Errf("max_state_age: %v", d.Val())
+			}
+			h.MaxStateAge = caddy.Duration(dur)
 		default:
 			return d.Errf("unknown sentinel subdirective %q", d.Val())
 		}
@@ -56,7 +67,8 @@ func parseHandlerCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler,
 //	    token       <token>
 //	    token_file  <path>
 //	    cache_file  <path>
-//	    fail_closed
+//	    fail_open                    (default: fail closed without state)
+//	    max_state_age <duration>     (stale state -> 503; 0 = off)
 //	}
 func parseGlobalOption(d *caddyfile.Dispenser, _ any) (any, error) {
 	app := new(App)
@@ -87,7 +99,18 @@ func parseGlobalOption(d *caddyfile.Dispenser, _ any) (any, error) {
 			}
 			app.CacheFile = d.Val()
 		case "fail_closed":
-			app.FailClosed = true
+			app.FailClosed = true // default since v1.5.1
+		case "fail_open":
+			app.FailOpen = true
+		case "max_state_age":
+			if !d.NextArg() {
+				return nil, d.ArgErr()
+			}
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil || dur < 0 {
+				return nil, d.Errf("max_state_age: %v", d.Val())
+			}
+			app.MaxStateAge = caddy.Duration(dur)
 		case "geoip_country":
 			if !d.NextArg() {
 				return nil, d.ArgErr()

@@ -72,6 +72,9 @@ type State struct {
 	// unix time, keyed by lower-case user name.
 	AuthRevoked map[string]int64 `json:"auth_revoked,omitempty"`
 
+	// Devices: current addresses of approved devices (device approval).
+	Devices *DeviceState `json:"devices,omitempty"`
+
 	// AuthTokens are bearer tokens for protected sites (stored as SHA-256).
 	// The agent checks them locally – no round trip to the panel.
 	AuthTokens []AuthToken `json:"auth_tokens,omitempty"`
@@ -83,7 +86,8 @@ type State struct {
 	// AuthSources lists the password sources available at all
 	// ("directory", "local").
 	AuthSources []string `json:"auth_sources,omitempty"`
-	// AuthFeatures switches optional login page features on ("reset" =
+	// AuthFeatures switches optional login page features on ("magic" =
+	// sign-in by e-mail link, "reset" =
 	// password reset by e-mail for access accounts).
 	AuthFeatures []string `json:"auth_features,omitempty"`
 
@@ -213,6 +217,9 @@ type Policy struct {
 	// Auth puts a login (Active Directory / LDAP + TOTP) in front of the site.
 	Auth AuthPolicy `json:"auth"`
 
+	// Devices restricts the policy to addresses of approved devices.
+	Devices DevicePolicy `json:"devices,omitzero"`
+
 	// PathRules override the policy for matching requests (exceptions,
 	// areas with/without login, API keys, internal-only paths …). The first
 	// matching rule wins.
@@ -327,6 +334,10 @@ type AuthPolicy struct {
 	// (settings). CookieDomain is filled in by the panel.
 	SSO          bool   `json:"sso"`
 	CookieDomain string `json:"cookie_domain,omitempty"`
+	// NoMagicLink hides the sign-in by e-mail link for this policy (it is
+	// offered when switched on in the settings and access accounts are
+	// allowed).
+	NoMagicLink bool `json:"no_magic_link,omitempty"`
 }
 
 // AuthRequest is sent by the agent to /api/agent/auth for a login step.
@@ -340,7 +351,9 @@ type AuthRequest struct {
 	UA     string `json:"ua"`
 	// Step: password | totp | enroll | pwchange | code (OAuth2);
 	// self-service: account, acct_password, acct_totp, acct_totp_confirm,
-	// acct_recovery, acct_logout_all; reset_request, reset_check, reset.
+	// acct_recovery, acct_logout_all; reset_request, reset_check, reset;
+	// sign-in by e-mail: magic_request, magic_check, magic (link),
+	// magic_code (code from the mail, Ticket of the waiting page).
 	Step     string `json:"step"`
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
@@ -450,6 +463,9 @@ type AuthResponse struct {
 	NoTOTP bool `json:"no_totp,omitempty"`
 	// NeedCode: the step needs a TOTP or recovery code (reset_check).
 	NeedCode bool `json:"need_code,omitempty"`
+	// RD: where to continue after a login that did not start on this page
+	// (e-mail link: the target stored with the request).
+	RD string `json:"rd,omitempty"`
 	// OIDC answers a Step "oidc" request.
 	OIDC *OIDCReply `json:"oidc,omitempty"`
 }
@@ -745,7 +761,10 @@ type Ingest struct {
 	// Counters are exact per host/status counts for the batch interval
 	// (independent of sampling), keyed "host|policy|status|action".
 	Counters []Counter `json:"counters"`
-	Dropped  int64     `json:"dropped"`
+	// TLS: exact counts of the negotiated TLS version and key exchange per
+	// host for the batch interval (see TLSLabel).
+	TLS     []TLSCount `json:"tls,omitempty"`
+	Dropped int64      `json:"dropped"`
 	// Batch identifies this batch; a retry after a timeout carries the same
 	// ID so the panel does not store it twice.
 	Batch string `json:"batch,omitempty"`
@@ -859,6 +878,12 @@ type Request struct {
 	// Why holds the concrete evidence for the decision (matching list entry,
 	// limit, reason given by the directory …).
 	Why string `json:"why,omitempty"`
+	// Attack: the web attack rule the panel matched (set by the panel, never
+	// taken from an agent).
+	Attack string `json:"atk,omitempty"`
+	// TLS: negotiated version and key exchange ("1.3/X25519MLKEM768"),
+	// empty for plain HTTP.
+	TLS string `json:"tls,omitempty"`
 }
 
 // Actions taken by the agent.
@@ -890,6 +915,11 @@ const (
 	ActionBotLimit    = "bot_limit"     // crawler slowed down (429)
 	ActionBotFake     = "bot_fake"      // claims to be a search engine but is not
 	ActionToken       = "auth_token"    // invalid or expired site access token
+	ActionDevice      = "device"        // address of no approved device (device approval)
+	// fail-safe answers of the agent (v1.5.1)
+	ActionStale         = "stale_state"    // no or stale state from the panel (fail closed / max_state_age)
+	ActionPolicyMissing = "policy_missing" // explicitly named policy not in the state
+	ActionWAFError      = "waf_error"      // request could not be inspected completely (WAF block mode)
 )
 
 // KnownAction reports whether a is an action an agent can report (also
@@ -899,7 +929,8 @@ func KnownAction(a string) bool {
 	case "", ActionBanned, ActionIPDeny, ActionMaintenance, ActionMethod, ActionUserAgent, ActionHoneypot,
 		ActionBodyLimit, ActionRateLimit, ActionRateBan, ActionWAFBlock, ActionWAFDetect, ActionGeo, ActionFeed,
 		ActionFeedMatch, ActionChallenge, ActionChallengeOK, ActionAuth, ActionAuthFail, ActionAuthDenied,
-		ActionAuthOK, ActionPathBlock, ActionRedirect, ActionAPIKey, ActionBot, ActionBotLimit, ActionBotFake, ActionToken:
+		ActionAuthOK, ActionPathBlock, ActionRedirect, ActionAPIKey, ActionBot, ActionBotLimit, ActionBotFake, ActionToken,
+		ActionDevice, ActionStale, ActionPolicyMissing, ActionWAFError:
 		return true
 	}
 	return false

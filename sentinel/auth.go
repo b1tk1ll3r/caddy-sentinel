@@ -35,6 +35,7 @@ const (
 	authLogoutPath = "/.sentinel/auth/logout"
 	authMePath     = "/.sentinel/auth/me"
 	authResetPath  = "/.sentinel/auth/reset"
+	authMagicPath  = "/.sentinel/auth/magic"
 	authOAuthStart = "/.sentinel/auth/oauth/start"
 	authOAuthDone  = "/.sentinel/auth/oauth/done"
 	authCookie     = "__sentinel_auth"
@@ -395,6 +396,7 @@ func (h *Handler) serveAuth(w http.ResponseWriter, r *http.Request, info *reqInf
 	base := authView{Title: title, RD: rd}
 	base.Password, base.PasswordHint = passwordSources(st, eff)
 	base.Reset = st.sources["feature:reset"] && st.sources["local"] && protocol.SourceAllowed(eff, "local")
+	base.Magic = st.sources["feature:magic"] && st.sources["local"] && protocol.SourceAllowed(eff, "local") && !eff.NoMagicLink
 	for _, p := range st.raw.AuthProviders {
 		if protocol.SourceAllowed(eff, "oidc:"+p.ID) && (!p.Open || protocol.OpenSourceAllowed(eff, "oidc:"+p.ID)) && st.raw.PanelURL != "" {
 			base.Providers = append(base.Providers, providerView{Name: p.Name, Href: authOAuthStart + "?p=" + url.QueryEscape(p.ID) + "&rd=" + url.QueryEscape(rd)})
@@ -433,6 +435,12 @@ func (h *Handler) serveAuth(w http.ResponseWriter, r *http.Request, info *reqInf
 		return h.authPage(w, r, info, http.StatusOK, "", v)
 	case authResetPath:
 		return h.serveReset(w, r, info, st, pol, addr, base)
+	case authMagicPath:
+		ruleID := ""
+		if rule != nil {
+			ruleID = rule.ID
+		}
+		return h.serveMagic(w, r, info, st, pol, addr, ruleID, base)
 	case authMePath, strings.TrimSuffix(authPrefix, "/"), authPrefix:
 		if sess != nil && !strings.Contains(r.Header.Get("Accept"), "json") {
 			return h.serveAccount(w, r, info, st, pol, addr, sess, base)
@@ -829,6 +837,7 @@ type authView struct {
 	URI          string
 	// self-service
 	Reset    bool // offer "forgot password"
+	Magic    bool // offer the sign-in by e-mail link
 	Account  *protocol.AccountInfo
 	CSRF     string
 	Codes    []string
@@ -867,6 +876,8 @@ func (v authView) Heading() string {
 		return "Neues Passwort festlegen"
 	case "reset_request", "reset_sent", "reset", "reset_done":
 		return "Passwort zurücksetzen"
+	case "magic_request", "magic_sent", "magic_confirm":
+		return "Per E-Mail anmelden"
 	case "consent":
 		return "Zugriff erlauben?"
 	case "oidc_logout":
@@ -924,14 +935,16 @@ var authTmpl = template.Must(template.New("auth").Funcs(template.FuncMap{
 			return ""
 		case a.TOTP:
 			return "code"
-		case strings.HasPrefix(a.Source, "oidc:"):
+		case strings.HasPrefix(a.Source, "oidc:"), a.Source == "local" && !a.CanPassword:
+			// provider accounts and accounts without password: a recent
+			// sign-in is the proof
 			return ""
 		}
 		return "password"
 	},
 	"result": func(r string) string {
 		return map[string]string{"ok": "Anmeldung", "fail": "Fehlversuch", "denied": "abgelehnt", "locked": "gesperrt", "enroll": "Einrichtung",
-			"change": "Änderung", "reset": "Reset angefordert", "error": "Störung"}[r]
+			"change": "Änderung", "reset": "Reset angefordert", "magic": "Anmeldelink angefordert", "error": "Störung"}[r]
 	},
 	"codesURI": func(codes []string, title string) template.URL {
 		body := "Wiederherstellungscodes – " + title + "\r\nJeder Code funktioniert genau einmal anstelle des Codes aus der Authenticator-App.\r\n\r\n" + strings.Join(codes, "\r\n") + "\r\n"
@@ -987,7 +1000,8 @@ table{width:100%;border-collapse:collapse;font-size:12.5px}td{padding:5px 6px 5p
 <label for="u">Benutzername</label><input id="u" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required value="{{.Username}}" {{if not .Username}}autofocus{{end}}>
 <label for="p">Passwort</label><input id="p" name="password" type="password" autocomplete="current-password" required {{if .Username}}autofocus{{end}}>
 <button type="submit">Anmelden</button></form>
-{{if .Reset}}<p class="foot" style="margin-top:10px"><a href="/.sentinel/auth/reset">Passwort vergessen?</a></p>{{end}}{{end}}
+{{if .Reset}}<p class="foot" style="margin-top:10px"><a href="/.sentinel/auth/reset">Passwort vergessen?</a></p>{{end}}
+{{if .Magic}}<div class="or"><span>oder</span></div><a class="btn alt" href="/.sentinel/auth/magic?rd={{.RD}}">Ohne Passwort per E-Mail anmelden</a>{{end}}{{end}}
 {{if .Providers}}{{if .Password}}<div class="or"><span>oder</span></div>{{end}}
 {{range .Providers}}<a class="btn alt" href="{{.Href}}">Mit {{.Name}} anmelden</a>{{end}}{{end}}
 {{if .PasswordHint}}<p class="foot">{{.PasswordHint}}</p>{{end}}
@@ -1081,6 +1095,7 @@ table{width:100%;border-collapse:collapse;font-size:12.5px}td{padding:5px 6px 5p
 <label for="np2">Neues Passwort wiederholen</label><input id="np2" name="new_password2" type="password" autocomplete="new-password" minlength="10" required>
 <p class="hint">Mindestens 10 Zeichen. Andere Geräte werden danach abgemeldet.</p>
 <button type="submit">Passwort ändern</button></form></details>
+{{else if eq .Source "local"}}<p class="t muted">Dieses Konto hat kein Passwort – du meldest dich per E-Mail-Link oder -Code an.</p>
 {{else}}<p class="t muted">Das Passwort wird über {{.SourceLabel}} verwaltet und dort geändert.</p>{{end}}
 {{if .Recent}}<h2>Letzte Aktivität</h2>
 <table>{{range .Recent}}<tr><td class="r">{{unixms .TS}}</td><td{{if or (eq .Result "fail") (eq .Result "locked") (eq .Result "denied")}} class="bad-t"{{end}}>{{result .Result}}{{if .Detail}} – {{.Detail}}{{end}}</td><td class="muted">{{.Host}}<br>{{.IP}}{{if .Device}} · {{.Device}}{{end}}</td></tr>{{end}}</table>
@@ -1119,6 +1134,25 @@ table{width:100%;border-collapse:collapse;font-size:12.5px}td{padding:5px 6px 5p
 <label for="np2">Neues Passwort wiederholen</label><input id="np2" name="new_password2" type="password" autocomplete="new-password" minlength="10" required>
 <p class="hint">Mindestens 10 Zeichen, nicht das bisherige Passwort.</p>
 <button type="submit">Speichern und anmelden</button></form>
+{{else if eq .Step "magic_request"}}
+<p class="t">Gib deinen Benutzernamen oder deine E-Mail-Adresse ein. Du bekommst eine E-Mail mit einem Anmeldelink und einem Code – ganz ohne Passwort.</p>
+<form method="post" action="/.sentinel/auth/magic"><input type="hidden" name="rd" value="{{.RD}}">
+<label for="u">Benutzername oder E-Mail</label><input id="u" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus value="{{.Username}}">
+<button type="submit">Anmeldelink senden</button></form>
+<p class="hint">Gilt nur für Zugangskonten mit hinterlegter E-Mail-Adresse.</p>
+<p class="foot"><a href="/.sentinel/auth/login?rd={{.RD}}">Zurück zur Anmeldung</a></p>
+{{else if eq .Step "magic_sent"}}
+<p class="t">Öffne den Link aus der E-Mail – oder gib hier den Code aus der E-Mail ein (praktisch, wenn du die E-Mail auf einem anderen Gerät liest).</p>
+<form method="post" action="/.sentinel/auth/magic" autocomplete="off"><input type="hidden" name="step" value="code"><input type="hidden" name="ticket" value="{{.Ticket}}"><input type="hidden" name="rd" value="{{.RD}}">
+<label for="c">Code aus der E-Mail</label><input id="c" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{8,9}" maxlength="9" required autofocus>
+<button type="submit">Anmelden</button></form>
+<p class="hint">Keine E-Mail? Spam-Ordner prüfen oder in einigen Minuten einen neuen Link anfordern.</p>
+<p class="foot"><a href="/.sentinel/auth/magic?rd={{.RD}}">Neuen Link anfordern</a> · <a href="/.sentinel/auth/login?rd={{.RD}}">Zurück zur Anmeldung</a></p>
+{{else if eq .Step "magic_confirm"}}
+{{if .User}}<p class="who">Konto: <b>{{.User}}</b></p>{{end}}
+<form method="post" action="/.sentinel/auth/magic"><input type="hidden" name="t" value="{{.Token}}">
+<button type="submit">Jetzt anmelden</button></form>
+<p class="hint">Nur bestätigen, wenn du die Anmeldung selbst angefordert hast. Der Link gilt einmal.</p>
 {{else if eq .Step "reset_request"}}
 <p class="t">Gib deinen Benutzernamen oder deine E-Mail-Adresse ein. Du bekommst einen Link, mit dem du ein neues Passwort setzt.</p>
 <form method="post" action="/.sentinel/auth/reset">

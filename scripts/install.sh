@@ -534,7 +534,8 @@ fetch() { # url dest
 # SSH-Schlüssel (SHA256SUMS.sig, ssh-keygen -Y sign); geprüft wird mit
 # ssh-keygen -Y verify – OpenSSH ist auf praktisch jedem Server vorhanden.
 # Öffentlicher Schlüssel (eine Zeile je Schlüssel, beim Wechsel alter und
-# neuer): leer = keine Pflicht. Muss scripts/release-signing.pub
+# neuer). Leer: Downloads brechen ab (nur --skip-signature lädt dann
+# ungeprüft). Muss scripts/release-signing.pub
 # entsprechen (die CI prüft das). Ist ein Schlüssel bekannt, ist eine
 # gültige Signatur Pflicht; abschalten nur mit --skip-signature.
 RELEASE_SIGNING_PUBKEY=''
@@ -555,7 +556,14 @@ signing_keys() {
 verify_signature() {
 	local keys
 	keys=$(signing_keys)
-	[ -n "$keys" ] || return 0
+	if [ -z "$keys" ]; then
+		# kein Schlüssel = keine prüfbare Herkunft: nur ausdrücklich (audit H-13)
+		if [ "$SKIP_SIG" = 1 ]; then
+			warn "Kein Signaturschlüssel bekannt und --skip-signature gesetzt – die Herkunft des Downloads ist NICHT geprüft."
+			return 0
+		fi
+		die "Dieses Skript enthält keinen Signaturschlüssel für Releases (RELEASE_SIGNING_PUBKEY) – die Herkunft des Downloads lässt sich nicht prüfen. Abbruch. Offizielle Releases sind signiert; für eigene, unsignierte Builds: --skip-signature."
+	fi
 	if [ "$SKIP_SIG" = 1 ]; then
 		warn "Signaturprüfung ausdrücklich abgeschaltet (--skip-signature) – die Herkunft der Prüfsummen ist NICHT geprüft."
 		return 0

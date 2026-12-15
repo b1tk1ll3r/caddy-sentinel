@@ -5,7 +5,7 @@
 #   docker buildx build -f deploy/docker/Dockerfile.release --target caddy -t caddy-sentinel .
 #   docker buildx build -f deploy/docker/Dockerfile.release --target panel -t caddy-sentinel-panel .
 
-FROM alpine:3.24 AS base
+FROM alpine:3.22 AS base
 ARG VERSION=dev
 RUN apk add --no-cache ca-certificates tzdata libcap-utils mailcap \
  && addgroup -S -g 1000 caddy \

@@ -19,28 +19,44 @@ jobs:
     name: Tests & Build (amd64)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: stable
+          go-version-file: sentinel/go.mod
           cache-dependency-path: '**/go.mod'
 
-      - name: go mod tidy
+      # gelockte Abhängigkeiten (audit M-19): go.sum muss vollständig und
+      # aufgeräumt eingecheckt sein
+      - name: go mod verify / tidy
         run: |
-          for d in sentinel caddy panel; do (cd "$d" && go mod tidy); done
+          for d in sentinel caddy panel client; do (cd "$d" && go mod verify && go mod tidy); done
+          git diff --exit-code -- '*/go.mod' '*/go.sum' || { echo "::error::go.mod/go.sum sind nicht aufgeräumt – lokal 'go mod tidy' ausführen und einchecken"; exit 1; }
 
       - name: Format
         run: |
-          out=$(gofmt -l sentinel caddy panel)
+          out=$(gofmt -l sentinel caddy panel tools client)
           if [ -n "$out" ]; then echo "Nicht formatiert:"; echo "$out"; exit 1; fi
 
       - name: Tests
         run: |
           (cd sentinel && go vet ./... && go test -race ./...)
-          (cd panel && go vet ./... && go test ./...)
+          (cd panel && go vet ./... && go test -race ./...)
+
+      # Geräte-Client: Linux- und Windows-Code prüfen, Tests, und alle
+      # Release-Plattformen bauen (reines Go, CGO_ENABLED=0)
+      - name: Geräte-Client
+        run: |
+          cd client
+          go vet ./...
+          GOOS=windows go vet ./...
+          go test -race ./...
+          for t in windows/amd64 windows/arm64 linux/amd64 linux/arm64; do
+            echo "build $t"
+            CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -o /dev/null .
+          done
 
       - name: JavaScript-Syntax
         run: |
@@ -48,8 +64,35 @@ jobs:
             cp "$f" /tmp/check.mjs && node --check /tmp/check.mjs || { echo "Syntaxfehler in $f"; exit 1; }
           done
 
+      # mit den Versionen aus go.mod (lokale Builds, build.sh PINNED=1):
+      # nur als Hinweis – maßgeblich ist der Job latest-deps bzw. das Release
+      - name: Schwachstellen in go.mod-Versionen (Hinweis)
+        continue-on-error: true
+        run: |
+          rc=0
+          for d in sentinel caddy panel; do
+            (cd "$d" && go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 -tags coraza.disabled_operators.inspectFile ./...) || rc=1
+          done
+          [ "$rc" = 0 ] || echo "::warning::govulncheck meldet erreichbare Schwachstellen in den go.mod-Versionen – Abhängigkeiten aktualisieren"
+          exit "$rc"
+
       - name: Shell-Skripte
         run: shellcheck -S error scripts/*.sh deploy/install.sh build.sh
+
+      # install.sh und update.sh tragen denselben öffentlichen Signaturschlüssel
+      # wie scripts/release-signing.pub (sonst prüfen Installationen gegen
+      # einen anderen Schlüssel, als das Release signiert)
+      - name: Signaturschlüssel in den Skripten
+        run: |
+          get() { awk -v q="'" 'index($0, "RELEASE_SIGNING_PUBKEY=" q) == 1 { f = 1; $0 = substr($0, 25) } f { i = index($0, q); if (i) { printf "%s", substr($0, 1, i - 1); exit } print }' "$1"; }
+          a=$(get scripts/install.sh); b=$(get scripts/update.sh)
+          [ "$a" = "$b" ] || { echo "::error::RELEASE_SIGNING_PUBKEY in install.sh und update.sh unterscheiden sich"; exit 1; }
+          if [ -f scripts/release-signing.pub ]; then
+            want=$(grep -v '^#' scripts/release-signing.pub | sed '/^[[:space:]]*$/d')
+            [ "$a" = "$want" ] || { echo "::error::RELEASE_SIGNING_PUBKEY entspricht nicht scripts/release-signing.pub"; exit 1; }
+          elif [ -n "$a" ]; then
+            echo "::error::RELEASE_SIGNING_PUBKEY gesetzt, aber scripts/release-signing.pub fehlt"; exit 1
+          fi
 
       - name: Release-Build (Testlauf)
         env:
@@ -57,8 +100,81 @@ jobs:
           VERSION: ci-${{ github.sha }}
         run: bash ./scripts/build-release.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ci-linux-amd64
           path: dist/*.tar.gz
           retention-days: 7
+
+  # Geräte-Client unter echtem Windows: Tests, dann install (Dienst,
+  # Ereignisquelle, ACL), status und uninstall --purge als Rauchtest. Die
+  # Runner laufen mit Administratorrechten; der Server ist unerreichbar, die
+  # erste Meldung schlägt also fehl – install muss trotzdem 0 liefern.
+  client-windows:
+    name: Geräte-Client (Windows)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: sentinel/go.mod
+          cache-dependency-path: '**/go.mod'
+      - name: Tests
+        working-directory: client
+        run: go test ./...
+      - name: install / status / uninstall
+        shell: bash
+        working-directory: client
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/sentinel-device.exe" .
+          # Token-Format sdv1_ + base64url(32 Zufallsbytes) ohne Padding
+          tok="sdv1_$(head -c 32 /dev/urandom | base64 -w0 | tr '+/' '-_' | tr -d '=')"
+          "$RUNNER_TEMP/sentinel-device.exe" install --url https://127.0.0.1:9 --token "$tok" --name CI-TEST
+          pf=${PROGRAMFILES:-${ProgramFiles:-C:/Program Files}}
+          pd=${PROGRAMDATA:-${ProgramData:-C:/ProgramData}}
+          exe="$pf/Caddy Sentinel Device/sentinel-device.exe"
+          test -f "$exe"
+          q=$(sc.exe query CaddySentinelDevice); echo "$q"; grep -q RUNNING <<<"$q"
+          q=$(sc.exe qc CaddySentinelDevice); echo "$q"; grep -q 'sentinel-device.exe" service' <<<"$q"
+          sleep 3
+          "$exe" status
+          # Wiederholung = Aktualisierung (Dienst läuft aus der Zieldatei)
+          "$RUNNER_TEMP/sentinel-device.exe" install
+          "$exe" uninstall --purge
+          sleep 5
+          if sc.exe query CaddySentinelDevice >/dev/null 2>&1; then echo "Dienst noch vorhanden"; exit 1; fi
+          if [ -e "$exe" ]; then echo "Binärdatei noch vorhanden"; exit 1; fi
+          if [ -e "$pd/Caddy Sentinel Device" ]; then echo "Daten noch vorhanden"; exit 1; fi
+
+  # Releases bauen mit CADDY_VERSION=latest und UPGRADE_WAF=1 – hier dieselbe
+  # Kombination testen, damit neue Caddy-/Coraza-Versionen vor dem Release
+  # auffallen.
+  latest-deps:
+    name: Tests mit neuesten Caddy/Coraza/CRS
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: stable
+          cache-dependency-path: '**/go.mod'
+      - name: Auflösen und testen
+        env:
+          RESOLVE_ONLY: "1"
+          CADDY_VERSION: latest
+          UPGRADE_WAF: "1"
+        run: bash ./scripts/build-release.sh
+      # wie im Release (resolve-Job): erreichbare bekannte Schwachstellen in
+      # den aufgelösten Versionen lassen den Lauf scheitern
+      - name: Schwachstellen (govulncheck)
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          set -e
+          run() { (cd "$1" && go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 -tags "$2" ./...); }
+          run sentinel coraza.disabled_operators.inspectFile
+          run caddy coraza.disabled_operators.inspectFile
+          run panel "sqlite_omit_load_extension osusergo netgo coraza.disabled_operators.inspectFile"

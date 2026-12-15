@@ -11,7 +11,7 @@ import (
 // migrate applies additive schema changes to existing databases.
 func (s *Store) migrate() error {
 	cols := map[string][]string{
-		"requests":        {"cc TEXT", "asn INTEGER", "aso TEXT", "usr TEXT", "sref TEXT", "why TEXT", "rule TEXT", "port INTEGER", "inst TEXT NOT NULL DEFAULT 'local'"},
+		"requests":        {"cc TEXT", "asn INTEGER", "aso TEXT", "usr TEXT", "sref TEXT", "why TEXT", "rule TEXT", "port INTEGER", "inst TEXT NOT NULL DEFAULT 'local'", "atk TEXT", "tls TEXT"},
 		"config_versions": {"inst TEXT NOT NULL DEFAULT 'local'"},
 		"events":          {"inst TEXT NOT NULL DEFAULT ''"},
 		"users":           {"role TEXT DEFAULT 'admin'", "totp_secret TEXT", "totp_enabled INTEGER DEFAULT 0", "last_login INTEGER", "source TEXT DEFAULT 'local'", "display TEXT"},
@@ -119,7 +119,16 @@ CREATE INDEX IF NOT EXISTS requests_cc ON requests(cc, ts);
 	if err := s.migrateOIDC(); err != nil {
 		return err
 	}
+	if err := s.migrateDevices(); err != nil {
+		return err
+	}
 	if err := s.migratePasskeys(); err != nil {
+		return err
+	}
+	if err := s.migrateThreats(); err != nil {
+		return err
+	}
+	if err := s.migrateTLSStats(); err != nil {
 		return err
 	}
 	return s.migrateAgg()

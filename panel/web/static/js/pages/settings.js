@@ -1,7 +1,7 @@
-import { del, el, mount, get, post, put, panel, tabs, field, toggle, select, linesInput, toast, errToast, confirmDialog, copy, fmtBytes, fmtAgo, empty, ROLES, roleLabel, modal, untilInput, fmtUnix, fmtUntil, can } from '../ui.js';
+import { del, el, mount, get, post, put, panel, tabs, field, toggle, select, linesInput, toast, errToast, confirmDialog, copy, fmtBytes, fmtAgo, empty, ROLES, roleLabel, modal, untilInput, fmtUnix, fmtUntil, can, fmtInt } from '../ui.js';
 import { setActions } from '../app.js';
 
-const SIGNALS = { waf_block: 'WAF-Block', waf_detect: 'WAF-Treffer (je 5 Score)', honeypot: 'Honeypot-Treffer', not_found: '404-Antwort', auth_fail: '401/403 / Login fehlgeschlagen', path_block: 'Pfad-Sperre (Regel)', bad_request: '400-Antwort', scanner_ua: 'Angriffstool erkannt', rate_limit: 'Ratelimit überschritten', user_agent: 'Gesperrter User-Agent', method: 'Unerlaubte Methode', ip_deny: 'IP-Sperrliste', burst: 'Request-Burst', body_limit: 'Body zu groß', geo_block: 'Geo-Sperre', feed_block: 'Threat-Feed-Block', challenge: 'Challenge ausgeliefert', bot_fake: 'Gefälschter Suchmaschinen-Bot', bot: 'Crawler gesperrt/gebremst' };
+const SIGNALS = { waf_block: 'WAF-Block', waf_detect: 'WAF-Treffer (je 5 Score)', honeypot: 'Honeypot-Treffer', not_found: '404-Antwort', auth_fail: '401/403 / Login fehlgeschlagen', path_block: 'Pfad-Sperre (Regel)', bad_request: '400-Antwort', scanner_ua: 'Angriffstool erkannt', rate_limit: 'Ratelimit überschritten', user_agent: 'Gesperrter User-Agent', method: 'Unerlaubte Methode', ip_deny: 'IP-Sperrliste', burst: 'Request-Burst', body_limit: 'Body zu groß', geo_block: 'Geo-Sperre', feed_block: 'Threat-Feed-Block', challenge: 'Challenge ausgeliefert', bot_fake: 'Gefälschter Suchmaschinen-Bot', bot: 'Crawler gesperrt/gebremst', web_exploit: 'Exploit-Versuch (Angriffsregel, nur fehlgeschlagen/blockiert)', web_probe: 'Suche nach sensiblen Dateien (Angriffsregel)' };
 
 export async function render(root, _p, scope, q) {
   const data = await get('/settings', scope.signal);
@@ -22,15 +22,60 @@ export async function render(root, _p, scope, q) {
   const body = el('div.stack');
   const draw = () => {
     history.replaceState(null, '', '#/settings?tab=' + tab);
-    const tabList = [['ids', 'Bedrohungserkennung'], ['alerts', 'Benachrichtigungen'], ['network', 'Netz & Vertrauen'], ['data', 'Telemetrie & Speicher'], ['agent', 'Agent & Caddy'], ['users', 'Benutzer'], ['backup', 'Sicherung'], ['account', 'Konto & Sicherheit'], ['tokens', 'API-Tokens'], ['about', 'Über & Lizenzen']]
+    const tabList = [['ids', 'Bedrohungserkennung'], ['alerts', 'Benachrichtigungen'], ['network', 'Netz & Vertrauen'], ['data', 'Telemetrie & Speicher'], ['agent', 'Agent & Caddy'], ['users', 'Benutzer'], ['passwords', 'Passwortregeln'], ['backup', 'Sicherung'], ['account', 'Konto & Sicherheit'], ['tokens', 'API-Tokens'], ['about', 'Über & Lizenzen']]
       .filter(([k]) => isAdmin || ['account', 'tokens', 'about'].includes(k));
     if (!isAdmin && !['tokens', 'about'].includes(tab)) tab = 'account';
     mount(root, tabs(tabList, tab, (t) => { tab = t; draw(); }), body);
-    setActions(['account', 'tokens', 'about'].includes(tab) ? null : saveBtn);
-    ({ ids, alerts, network, dataTab, agent, users, backup, account, tokens, about })[tab === 'data' ? 'dataTab' : tab]();
+    setActions(['account', 'tokens', 'about', 'passwords'].includes(tab) ? null : saveBtn);
+    ({ ids, alerts, network, dataTab, agent, users, passwords, backup, account, tokens, about })[tab === 'data' ? 'dataTab' : tab]();
   };
 
   const num = (obj, key, attrs = {}) => el('input', { type: 'number', value: obj[key] ?? 0, ...attrs, oninput: (e) => { obj[key] = attrs.float ? parseFloat(e.target.value) : +e.target.value; markDirty(); } });
+
+  async function passwords() {
+    mount(body, el('div.spinner'));
+    const d = await get('/settings/passwords');
+    const c = d.config;
+    c.words ??= [];
+    const fileRow = el('div');
+    const urlRow = el('div');
+    const save = el('button.btn.primary', { disabled: true, onclick: async () => { try { await put('/settings/passwords', c); toast('Gespeichert', 'ok'); save.disabled = true; } catch (e) { errToast(e); } } }, 'Speichern');
+    const dirty = () => { save.disabled = false; };
+    const showMode = () => {
+      mount(urlRow, c.hibp === 'online' ? field('Range-API', el('input.mono', { value: c.hibp_url || d.default_url, oninput: (e) => { c.hibp_url = e.target.value.trim(); dirty(); } }),
+        'Standard: der Dienst von Have I Been Pwned. Ein eigener Spiegel der Range-API (z. B. mit dem haveibeenpwned-downloader befüllt) hält alles im Haus.') : null);
+      mount(fileRow, c.hibp === 'file' ? field('Hash-Datei', el('input.mono', { value: c.hibp_file || '', placeholder: '/var/lib/caddy-sentinel/pwnedpasswords.txt', oninput: (e) => { c.hibp_file = e.target.value.trim(); dirty(); } }),
+        'Eine Zeile „SHA1:Anzahl“, nach Hash sortiert – so schreibt der haveibeenpwned-downloader die Datei im Einzeldatei-Modus (rund 40 GB). Das Panel sucht darin per Bisektion, offline.') : null);
+    };
+    const testIn = el('input', { type: 'password', placeholder: 'Passwort testen (wird nicht gespeichert)', autocomplete: 'new-password' });
+    const testUser = el('input', { placeholder: 'Benutzername (optional)' });
+    const testOut = el('div');
+    mount(body,
+      panel('Passwortregeln', el('div.stack', null,
+        el('p.muted', { style: { margin: 0 } }, 'Gelten für jedes Passwort, das in Sentinel gesetzt wird: Panel-Benutzer, Zugangskonten der Site-Anmeldung, Passwortänderung und -zurücksetzung im Self-Service. Vom Panel erzeugte Passwörter sind ausgenommen; Windows-/Domänenkonten richten sich nach der Richtlinie der Domäne.'),
+        el('div', null, el('b', null, 'Immer: '), 'mindestens 10 Zeichen, höchstens 72 Byte, nicht der Benutzername, nicht das bisherige Passwort.'),
+        toggle(c.common, (v) => { c.common = v; dirty(); }, `Häufige Passwörter ablehnen (${fmtInt(d.common_count)} eingebaut, offline)`),
+        toggle(c.no_username, (v) => { c.no_username = v; dirty(); }, 'Benutzernamen (auch Teile wie Vor- oder Nachname) im Passwort ablehnen'),
+        el('div.field.wide', null, el('span', null, 'Verbotene Wörter'), linesInput(c.words, (v) => { c.words = v; dirty(); }, { rows: 3, placeholder: 'Firmenname\nOrt\nProduktname' }),
+          el('small', null, 'Ab 3 Zeichen; Groß-/Kleinschreibung und einfache Ersetzungen (0→o, 3→e, @→a, $→s …) zählen nicht.')),
+        field('Abgleich mit bekannten Datenlecks (Pwned Passwords)', select([['off', 'aus'], ['online', 'online (k-Anonymität: nur 5 Zeichen des SHA-1 verlassen den Server)'], ['file', 'lokale Hash-Datei (offline)']], c.hibp || 'off', (v) => { c.hibp = v; dirty(); showMode(); })),
+        urlRow, fileRow,
+        el('div.fields', null,
+          field('Ablehnen ab Fundstellen', el('input', { type: 'number', min: 1, value: c.hibp_min || 1, oninput: (e) => { c.hibp_min = +e.target.value; dirty(); } })),
+          el('div.field', null, el('span', null, 'Wenn die Online-Prüfung nicht erreichbar ist'), toggle(c.fail_closed, (v) => { c.fail_closed = v; dirty(); }, 'ablehnen (sonst annehmen und protokollieren)'))),
+        el('div.row', null, save))),
+      panel('Testen', el('div.stack', null,
+        el('div.row', { style: { gap: '8px', flexWrap: 'wrap' } }, testIn, testUser, el('button.btn', {
+          onclick: async () => {
+            try {
+              const r = await post('/settings/passwords/test', { password: testIn.value, username: testUser.value });
+              mount(testOut, el('div.callout.' + (r.ok ? 'ok' : 'bad'), null, r.ok ? 'Würde angenommen.' : r.error, r.warning ? el('div', null, el('small', null, r.warning)) : null));
+            } catch (e) { errToast(e); }
+          },
+        }, 'Prüfen')),
+        el('small.muted', null, 'Die gespeicherten Regeln werden verwendet – vorher speichern.'), testOut)));
+    showMode();
+  }
 
   function ids() {
     const c = s.ids;
@@ -322,8 +367,11 @@ export async function render(root, _p, scope, q) {
               pwIn.value = '';
               const n = r.imported;
               toast(`Eingespielt: ${n.policies || 0} Policies, ${n.rulesets || 0} Regelsätze, ${n.feeds || 0} Feeds, ${n.monitors || 0} Monitore`, r.errors.length ? 'bad' : 'ok', 8000);
-              if (r.errors.length) modal('Teilweise eingespielt', el('ul', null, r.errors.map(e => el('li', null, e))));
-            } catch (e) { errToast(e); }
+              if (r.errors.length) modal('Teilweise eingespielt – bitte prüfen', el('ul', null, r.errors.map(e => el('li', null, e))));
+            } catch (e) {
+              if (e.data?.errors?.length) modal('Backup nicht eingespielt', el('div', null, el('p', null, e.message), el('ul', null, e.data.errors.map(x => el('li', null, x)))));
+              else errToast(e);
+            }
           },
         }, 'Backup einspielen')))));
   }

@@ -63,7 +63,7 @@ func encryptBackup(plain []byte, password string) (*encBackup, error) {
 }
 
 func decryptBackup(e *encBackup, password string) ([]byte, error) {
-	if e.Format != encBackupFormat || e.KDF != "scrypt" || len(e.Nonce) != 12 {
+	if e.Format != encBackupFormat || e.Version != 1 || e.KDF != "scrypt" || len(e.Nonce) != 12 {
 		return nil, errors.New("unbekanntes Format der verschlüsselten Sicherung")
 	}
 	key, err := backupKey(password, e.Salt, e.N, e.R, e.P)
@@ -90,7 +90,11 @@ func (s *Server) handleBackupEncrypted(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	b := s.buildBackup()
+	b, err := s.buildBackup()
+	if err != nil {
+		writeErr(w, 500, "Sicherung unvollständig – nicht erstellt: "+err.Error())
+		return
+	}
 	name := fmt.Sprintf("caddy-sentinel-backup-%s", time.Now().Format("2006-01-02"))
 	if req.Plain {
 		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`.json"`)

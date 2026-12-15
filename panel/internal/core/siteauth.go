@@ -397,6 +397,11 @@ func (e *Engine) siteLogin(req protocol.AuthRequest) *protocol.AuthResponse {
 	if pol == nil {
 		return deny("Für diese Seite ist keine Anmeldung eingerichtet.")
 	}
+	switch req.Step {
+	case "magic_request", "magic_check", "magic", "magic_code":
+		// the request stored target and path rule: decided there
+		return e.magicLink(req, pol)
+	}
 	// the path rule of the target URL decides groups, second factor and sources
 	a := protocol.EffectiveAuth(pol.Auth, pol.RuleByID(req.Rule))
 	if !a.Enabled {
@@ -725,6 +730,7 @@ func (s *Server) handleDirUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range us {
 		us[i].Passkeys = count[strings.ToLower(us[i].Username)]
+		us[i].Passwordless = us[i].Source == store.SourceLocal && us[i].PWHash == ""
 	}
 	writeJSON(w, 200, us)
 }

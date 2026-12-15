@@ -411,6 +411,10 @@ func (s *Server) handleUserCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "Das Passwort ist zu lang (höchstens 72 Byte)")
 		return
 	}
+	if err := s.e.checkNewPassword(r.Context(), req.Password, req.Username); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	hash, _ := bcrypt.GenerateFromPassword([]byte(req.Password), 12)
 	if _, err := s.e.Store.CreateUser(req.Username, string(hash), req.Role); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
@@ -457,6 +461,10 @@ func (s *Server) handleUserUpdate(w http.ResponseWriter, r *http.Request) {
 	if req.Password != "" {
 		if len(req.Password) < 10 || len(req.Password) > maxPasswordBytes {
 			writeErr(w, 400, "Passwort: 10 bis 72 Zeichen")
+			return
+		}
+		if err := s.e.checkNewPassword(r.Context(), req.Password, target.Username); err != nil {
+			writeErr(w, 400, err.Error())
 			return
 		}
 		hash, _ := bcrypt.GenerateFromPassword([]byte(req.Password), 12)

@@ -16,7 +16,7 @@ export function topTable(entries, { label = 'Wert', render, onPick, showErrors =
       el('td.num.muted', null, fmtMs(e.avg_ms)))))));
 }
 
-const EVENT_TYPES = { audit: 'Audit', waf: 'WAF', honeypot: 'Honeypot', ban: 'Sperre', unban: 'Entsperrt', alert: 'Alarm', config: 'Konfiguration', agent: 'Agent', ratelimit: 'Ratelimit', useragent: 'User-Agent' };
+const EVENT_TYPES = { audit: 'Audit', waf: 'WAF', honeypot: 'Honeypot', ban: 'Sperre', unban: 'Entsperrt', alert: 'Alarm', config: 'Konfiguration', agent: 'Agent', ratelimit: 'Ratelimit', useragent: 'User-Agent', device: 'Gerät' };
 export const eventTypeLabel = (t) => EVENT_TYPES[t] || t;
 
 export function eventList(events, { compact = false } = {}) {
@@ -108,6 +108,8 @@ export function requestDrawer(r) {
       el('dt', null, 'User-Agent'), el('dd', null, r.ua || '–'),
       r.ref ? [el('dt', null, 'Referer'), el('dd', null, r.ref)] : null,
       el('dt', null, 'Protokoll'), el('dd', null, r.proto || '–'),
+      el('dt', null, 'Verschlüsselung'), el('dd', null, !r.tls ? (r.proto ? 'unverschlüsselt (HTTP) oder ältere Agent-Version' : '–')
+        : el('span', null, el('span.mono', null, 'TLS ' + r.tls.replace('/', ' · ')), ' ', /MLKEM/i.test(r.tls) ? el('span.badge.ok', { title: 'Post-Quanten-Schlüsselaustausch (ML-KEM)' }, 'quantensicher') : el('span.badge.warn', { title: 'Klassischer Schlüsselaustausch ohne ML-KEM' }, 'klassisch'))),
       el('dt', null, 'Antwort'), el('dd', null, fmtBytes(r.b) + ' in ' + fmtMs(r.d)),
       el('dt', null, 'Policy'), el('dd', null, r.pol ? el('a', { href: '#/policies/' + r.pol }, r.pol) : '–'),
       r.a ? [el('dt', null, 'Aktion'), el('dd', null, actionBadge(r.a), r.det ? el('span.muted', null, ' ' + r.det) : null)] : null,

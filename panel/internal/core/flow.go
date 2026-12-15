@@ -344,8 +344,13 @@ func (e *Engine) lastState() *protocol.State {
 }
 
 func (e *Engine) resolvePolicy(st *protocol.State, hosts []string, explicit, def string) (string, string) {
-	if explicit != "" && e.Policy(explicit) != nil {
-		return explicit, "directive"
+	if explicit != "" {
+		// the agent never falls back from an explicit policy (it answers
+		// 503 if the policy is missing) – show that, not a fallback
+		if e.Policy(explicit) != nil {
+			return explicit, "directive"
+		}
+		return explicit, "missing"
 	}
 	if st != nil {
 		for _, h := range hosts {
@@ -749,6 +754,13 @@ func (e *Engine) policyStages(p *PolicyDoc, st *protocol.State) []FlowStage {
 		ipSum += fmt.Sprintf(", %d gesperrt", len(p.IP.Deny))
 	}
 	add("ip", "IP-Regeln", p.IP.Mode == "allowlist" || len(p.IP.Deny) > 0, ipSum)
+	if p.Devices.Mode != "" {
+		sum := map[string]string{protocol.DeviceModeOnly: "nur freigegebene Geräte", protocol.DeviceModeAnd: "Gerät und Anmeldung", protocol.DeviceModeOr: "Gerät oder Anmeldung"}[p.Devices.Mode]
+		if len(p.Devices.Groups) > 0 {
+			sum += " · Gruppen " + strings.Join(p.Devices.Groups, ", ")
+		}
+		add("devices", "Geräte-Freigabe", true, sum)
+	}
 	geo := []string{}
 	if p.Geo.Mode == "deny" {
 		geo = append(geo, "Länder gesperrt: "+strings.Join(p.Geo.Countries, ", "))

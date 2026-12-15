@@ -18,6 +18,12 @@
 #   SKIP_TESTS=1   Tests überspringen
 #   RESOLVE_ONLY=1 nur Versionen auflösen und testen, nichts bauen
 #   OUT            Ausgabeverzeichnis (Standard: ./dist)
+#   BUILD_CLIENT   Geräte-Client sentinel-device (client/) für windows/amd64,
+#                  windows/arm64, linux/amd64 und linux/arm64 mitbauen:
+#                  1 = zusätzlich (Standard), 0 = nicht, only = nur den Client
+#                  (unabhängig von ARCH; der Release-Workflow baut ihn so
+#                  einmal statt je Architektur). Ergebnis:
+#                  $OUT/sentinel-device-<version>-<os>-<arch>[.exe]
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -26,6 +32,11 @@ VERSION=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo de
 ARCH=${ARCH:-$(go env GOARCH)}
 OUT=${OUT:-$ROOT/dist}
 MOD=github.com/b1tk1ll3r/caddy-sentinel
+BUILD_CLIENT=${BUILD_CLIENT:-1}
+case "$BUILD_CLIENT" in
+  0|1|only) ;;
+  *) echo "BUILD_CLIENT muss 0, 1 oder only sein (nicht: $BUILD_CLIENT)" >&2; exit 1 ;;
+esac
 
 case "$ARCH" in
   amd64) GOARCH=amd64; GOARM= ;;
@@ -34,14 +45,6 @@ case "$ARCH" in
   *) echo "Nicht unterstützte Architektur: $ARCH" >&2; exit 1 ;;
 esac
 export GOOS=linux GOARCH GOARM
-
-NAME="caddy-sentinel_${VERSION}_linux_${ARCH}"
-STAGE="$OUT/$NAME"
-BIN="$OUT/linux_${ARCH}"
-rm -rf "$STAGE" "$BIN"
-mkdir -p "$STAGE" "$BIN"
-
-echo "==> Version $VERSION, linux/$ARCH ($(go version))"
 
 # Netzwerkschritte (Module laden, Prüfsummen von sum.golang.org) bei
 # vorübergehenden Fehlern wiederholen – z. B. "stream error … INTERNAL_ERROR".
@@ -54,6 +57,46 @@ retry() {
   done
 }
 host_go() { GOOS= GOARCH= GOARM= go "$@"; }
+
+# Geräte-Client: reines Go (CGO_ENABLED=0), eine Datei je Plattform. Die
+# Dateien liegen direkt in $OUT und gehen im Release in SHA256SUMS (und
+# damit in die Signatur) ein.
+CLIENT_TARGETS="windows/amd64 windows/arm64 linux/amd64 linux/arm64"
+build_client() {
+  echo "==> Geräte-Client sentinel-device ($CLIENT_TARGETS)"
+  (cd client && retry host_go mod download)
+  if [ "${SKIP_TESTS:-0}" != 1 ]; then
+    (cd client && host_go vet ./... && GOOS=windows GOARCH= GOARM= go vet ./... && host_go test ./...)
+  fi
+  mkdir -p "$OUT"
+  local t os arch ext file
+  for t in $CLIENT_TARGETS; do
+    os=${t%/*} arch=${t#*/} ext=
+    [ "$os" = windows ] && ext=.exe
+    file="$OUT/sentinel-device-${VERSION}-${os}-${arch}${ext}"
+    (cd client && CGO_ENABLED=0 GOOS=$os GOARCH=$arch GOARM= go build -trimpath \
+      -ldflags "-s -w -X ${MOD}/client/internal/device.Version=${VERSION}" -o "$file" .)
+    echo "    $(basename "$file")"
+  done
+  local native
+  native="$OUT/sentinel-device-${VERSION}-linux-$(GOOS= GOARCH= go env GOARCH)"
+  if [ "$(go env GOHOSTOS)" = linux ] && [ -x "$native" ]; then "$native" version; fi
+}
+
+if [ "$BUILD_CLIENT" = only ]; then
+  echo "==> Version $VERSION, nur Geräte-Client ($(go version))"
+  build_client
+  echo "Fertig: $OUT/sentinel-device-${VERSION}-*"
+  exit 0
+fi
+
+NAME="caddy-sentinel_${VERSION}_linux_${ARCH}"
+STAGE="$OUT/$NAME"
+BIN="$OUT/linux_${ARCH}"
+rm -rf "$STAGE" "$BIN"
+mkdir -p "$STAGE" "$BIN"
+
+echo "==> Version $VERSION, linux/$ARCH ($(go version))"
 
 if [ -n "${CADDY_VERSION:-}" ] || [ "${UPGRADE_WAF:-0}" = 1 ]; then
   pkgs=()
@@ -137,3 +180,7 @@ tar -C "$OUT" -czf "$OUT/$NAME.tar.gz" "$NAME"
 rm -rf "$STAGE"
 (cd "$OUT" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
 echo "Fertig: $OUT/$NAME.tar.gz"
+
+if [ "$BUILD_CLIENT" = 1 ]; then
+  build_client
+fi

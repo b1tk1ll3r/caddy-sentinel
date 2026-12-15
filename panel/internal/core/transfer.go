@@ -23,6 +23,7 @@ type transferSection struct {
 
 var transferSections = []transferSection{
 	{"ip", "IP-Listen", func(s, d *PolicyDoc) { d.IP, d.Test.IP = s.IP, s.Test.IP }},
+	{"devices", "Geräte-Freigabe", func(s, d *PolicyDoc) { d.Devices = s.Devices }},
 	{"geo", "Geo & Threat-Feeds", func(s, d *PolicyDoc) { d.Geo, d.FeedRules, d.Test.Geo = s.Geo, s.FeedRules, s.Test.Geo }},
 	{"filters", "Filter (Methoden, User-Agents, Honeypots, Größe)", func(s, d *PolicyDoc) {
 		d.AllowedMethods, d.BlockedUserAgents, d.HoneypotPaths, d.MaxBodyBytes, d.Test.Filters = s.AllowedMethods, s.BlockedUserAgents, s.HoneypotPaths, s.MaxBodyBytes, s.Test.Filters

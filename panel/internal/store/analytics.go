@@ -24,8 +24,8 @@ func (s *Store) InsertRequests(reqs []protocol.Request) error {
 
 func (s *Store) insertRequestsTx(tx *sql.Tx, reqs []protocol.Request) error {
 	{
-		st, err := tx.Prepare(`INSERT INTO requests(ts,host,method,path,query,ip,ua,ref,proto,status,bytes,dur,policy,action,detail,waf_score,hits,sampled,cc,asn,aso,usr,sref,why,rule,port,inst)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		st, err := tx.Prepare(`INSERT INTO requests(ts,host,method,path,query,ip,ua,ref,proto,status,bytes,dur,policy,action,detail,waf_score,hits,sampled,cc,asn,aso,usr,sref,why,rule,port,inst,atk,tls)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 		if err != nil {
 			return err
 		}
@@ -53,7 +53,7 @@ func (s *Store) insertRequestsTx(tx *sql.Tx, reqs []protocol.Request) error {
 				smp = 1
 			}
 			if _, err := st.Exec(r.T, r.Host, r.Method, r.Path, r.Query, r.IP, r.UA, r.Referer, r.Proto, r.Status, r.Bytes, r.Dur,
-				r.Policy, r.Action, r.Detail, r.WAFScore, hits, smp, r.Country, r.ASN, r.ASOrg, nullStr(r.User), nullStr(r.Ref), nullStr(r.Why), nullStr(r.Rule), r.Port, instOr(r.Inst)); err != nil {
+				r.Policy, r.Action, r.Detail, r.WAFScore, hits, smp, r.Country, r.ASN, r.ASOrg, nullStr(r.User), nullStr(r.Ref), nullStr(r.Why), nullStr(r.Rule), r.Port, instOr(r.Inst), nullStr(r.Attack), nullStr(r.TLS)); err != nil {
 				return err
 			}
 		}
@@ -67,7 +67,7 @@ var ErrDuplicateBatch = errors.New("batch already stored")
 // IngestBatch stores the counters and request records of one agent batch in
 // a single transaction. A non-empty batch ID is recorded in the same
 // transaction, so a retried batch is recognised and never stored twice.
-func (s *Store) IngestBatch(batch string, minute int64, cs []protocol.Counter, reqs []protocol.Request) error {
+func (s *Store) IngestBatch(batch string, minute int64, cs []protocol.Counter, reqs []protocol.Request, tlsCounts ...protocol.TLSCount) error {
 	return s.Tx(context.Background(), func(tx *sql.Tx) error {
 		if batch != "" {
 			res, err := tx.Exec(`INSERT OR IGNORE INTO ingest_batches(id, ts) VALUES(?, ?)`, batch, time.Now().Unix())
@@ -79,6 +79,9 @@ func (s *Store) IngestBatch(batch string, minute int64, cs []protocol.Counter, r
 			}
 		}
 		if err := s.addRollupsTx(tx, minute, cs); err != nil {
+			return err
+		}
+		if err := addTLSStatsTx(tx, minute*60/86400, tlsCounts); err != nil {
 			return err
 		}
 		if len(reqs) > 0 {
@@ -571,7 +574,7 @@ func (s *Store) Requests(f RequestFilter) ([]RequestRow, error) {
 	args = append(args, f.Limit)
 	rows, err := s.DB.Query(`SELECT id,ts,COALESCE(host,''),COALESCE(method,''),COALESCE(path,''),COALESCE(query,''),COALESCE(ip,''),COALESCE(ua,''),COALESCE(ref,''),COALESCE(proto,''),
 		COALESCE(status,0),COALESCE(bytes,0),COALESCE(dur,0),COALESCE(policy,''),COALESCE(action,''),COALESCE(detail,''),COALESCE(waf_score,0),COALESCE(hits,''),COALESCE(sampled,0),
-		COALESCE(cc,''),COALESCE(asn,0),COALESCE(aso,''),COALESCE(usr,''),COALESCE(sref,''),COALESCE(why,''),COALESCE(rule,''),COALESCE(port,0),COALESCE(inst,'local')
+		COALESCE(cc,''),COALESCE(asn,0),COALESCE(aso,''),COALESCE(usr,''),COALESCE(sref,''),COALESCE(why,''),COALESCE(rule,''),COALESCE(port,0),COALESCE(inst,'local'),COALESCE(atk,''),COALESCE(tls,'')
 		FROM requests WHERE `+where+` ORDER BY id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
@@ -583,7 +586,7 @@ func (s *Store) Requests(f RequestFilter) ([]RequestRow, error) {
 		var hits string
 		var smp int
 		if err := rows.Scan(&r.ID, &r.T, &r.Host, &r.Method, &r.Path, &r.Query, &r.IP, &r.UA, &r.Referer, &r.Proto,
-			&r.Status, &r.Bytes, &r.Dur, &r.Policy, &r.Action, &r.Detail, &r.WAFScore, &hits, &smp, &r.Country, &r.ASN, &r.ASOrg, &r.User, &r.Ref, &r.Why, &r.Rule, &r.Port, &r.Inst); err != nil {
+			&r.Status, &r.Bytes, &r.Dur, &r.Policy, &r.Action, &r.Detail, &r.WAFScore, &hits, &smp, &r.Country, &r.ASN, &r.ASOrg, &r.User, &r.Ref, &r.Why, &r.Rule, &r.Port, &r.Inst, &r.Attack, &r.TLS); err != nil {
 			return nil, err
 		}
 		if hits != "" {

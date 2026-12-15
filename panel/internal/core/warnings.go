@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/b1tk1ll3r/caddy-sentinel/panel/internal/store"
+	"github.com/b1tk1ll3r/caddy-sentinel/panel/internal/webrules"
 )
 
 type Warning struct {
@@ -99,6 +100,10 @@ func (e *Engine) collectWarnings(ctx context.Context, only string) []Warning {
 				add(Warning{Severity: 3, Kind: "monitor", Title: "Nicht erreichbar: " + m.Name, Detail: fmt.Sprintf("seit %s · %s", st.Since.Format("02.01. 15:04"), st.LastCheck.Error), Href: "#/uptime"})
 			}
 		}
+	}
+	// device approval
+	for _, w := range e.deviceWarnings(only) {
+		add(w)
 	}
 	// rules in test mode
 	for _, p := range e.Policies() {
@@ -189,6 +194,19 @@ func (e *Engine) collectWarnings(ctx context.Context, only string) []Warning {
 	for _, w := range e.settingsWarnings() {
 		add(w)
 	}
+	if e.threatConfig().WebRules {
+		if err := webrules.DefaultError(); err != nil || webrules.Default().Count() == 0 {
+			detail := "Der eingebettete Regelsatz enthält keine Regeln."
+			if err != nil {
+				detail = "Der eingebettete Regelsatz ist defekt: " + err.Error()
+			}
+			add(Warning{Severity: 2, Kind: "threats", Title: "Angriffsregeln (Krawl) nicht geladen – Web-Angriffe werden nicht benannt", Detail: detail, Href: "#/threats?tab=settings"})
+		}
+	}
+	if msg, at := e.StateBuildError(); msg != "" {
+		add(Warning{Severity: 3, Kind: "state", Title: "Agent-Zustand wird nicht aktualisiert",
+			Detail: "Lesefehler der Datenbank seit " + time.Unix(at, 0).Format("02.01. 15:04:05") + " (" + msg + "). Die Agenten setzen den letzten vollständigen Zustand weiter durch; neue Sperren und Widerrufe erreichen sie erst danach.", Href: "#/events"})
+	}
 	if e.Settings().IDS.DryRun {
 		add(Warning{Severity: 1, Kind: "ids", Title: "Bedrohungserkennung im Probebetrieb", Detail: "Das IDS sperrt keine IPs, es meldet nur.", Href: "#/settings?tab=ids"})
 	}
@@ -210,6 +228,10 @@ func (e *Engine) settingsWarnings() []Warning {
 	if s.SelfService.PasswordReset && !smtp {
 		w(2, "Passwort-Reset per E-Mail ist eingeschaltet, aber kein Mailserver eingerichtet",
 			"Der Link „Passwort vergessen?“ erscheint erst, wenn SMTP-Server und Absender eingetragen sind.", "#/settings?tab=alerts")
+	}
+	if s.SelfService.MagicLink && !smtp {
+		w(2, "Anmeldung per E-Mail-Link ist eingeschaltet, aber kein Mailserver eingerichtet",
+			"„Per E-Mail anmelden“ erscheint erst, wenn SMTP-Server und Absender eingetragen sind.", "#/settings?tab=alerts")
 	}
 	if s.Report.Enabled && (!smtp || len(s.Report.Recipients) == 0) {
 		w(1, "Wochenbericht ohne Mailserver oder Empfänger", "Der Bericht wird nicht verschickt.", "#/settings?tab=alerts")
@@ -260,6 +282,10 @@ func (e *Engine) instanceWarnings(ctx context.Context, inst, label string) []War
 	if t, err := e.target(inst); err == nil {
 		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
+		if cfg, err := t.Admin().Config(cctx); err == nil {
+			out = append(out, e.tlsWarnings(cfg, inst, label)...)
+			out = append(out, e.pkiRevWarnings(cfg, inst, label)...)
+		}
 		if b, err := t.Admin().Upstreams(cctx); err == nil {
 			var list []struct {
 				Address string `json:"address"`

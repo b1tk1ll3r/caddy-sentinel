@@ -103,6 +103,12 @@ Firewall mit eigenen Regelsätzen und Limits pro Site.
 - Intermediate-Verlauf: alle bisherigen Intermediates (aus der ACME-Datenbank und den Zertifikatsketten) mit Anzahl der damit ausgestellten Zertifikate
 - **Alle ausgestellten Zertifikate**: über `acme_server` an Clients (aus der step-ca-Datenbank von Caddy, inkl. ACME-Konto, Provisioner, Widerruf mit Grund) und per `tls internal` an Caddy selbst; Suche, Filter (gültig/abgelaufen/widerrufen, Quelle, Intermediate, nur neuestes je Name), Detailansicht und PEM-Download
 - ACME-Endpunkte aus der laufenden Konfiguration (Directory-URL, Laufzeit, Policy) und Alarm, wenn Root oder Intermediate ablaufen bzw. nicht erneuert wurden
+- **Sperrinformationen je Site:** RFC 9608 (`noRevAvail` für kurzlebige Zertifikate), **Sperrliste (CRL)**, **OCSP-Responder** und Ausstellerzertifikat (AIA) – mit Issuer `internal_extended` und Verteilpunkt `sentinel_pki` im Caddy-Build; Umstellen per Klick mit Vorschau, Zertifikate sperren (mit Grund, vorläufige Sperre aufhebbar), Sperrlisten je Intermediate auch über dessen Rotation hinaus
+
+**TLS & Post-Quanten-Verschlüsselung**
+- Je Site: TLS-Einstellung und tatsächlich ausgehandelter Schlüsselaustausch – Anteil der Verbindungen mit **ML-KEM** (X25519MLKEM768, Schutz gegen „jetzt aufzeichnen, später mit Quantencomputer entschlüsseln“), klassisch und unverschlüsselt
+- **„Nur Post-Quanten“ per Klick** (TLS 1.3 + ML-KEM) mit Vorschau, Caddy-Prüfung und Liste der Clients, die dadurch ausgesperrt würden; auch im Site-Assistenten
+- Warnungen, wenn eine Caddyfile ML-KEM abschaltet oder Backend-Zertifikate nicht prüft; HSTS- und Schlüsseltyp-Hinweise
 
 **Site-Login: AD, Zugangskonten, OAuth2/OIDC, Tokens + 2FA**
 - Beliebige Sites hinter Caddy pro Policy mit einer Anmeldung schützen – wahlweise mit **Domänenkonto** (AD/LDAP, auch `FIRMA\name` oder UPN), **lokalem Zugangskonto** (für Partner, Dienstleister, Notfälle; mit Gruppen, Ablaufdatum und Notiz) oder über **OAuth2/OpenID Connect** (Microsoft Entra ID, Google, Keycloak, Authentik, GitLab, GitHub oder jeder OIDC-Anbieter), optional plus TOTP-Code; den Authenticator richten Benutzer beim ersten Login selbst per QR-Code ein
@@ -113,6 +119,7 @@ Firewall mit eigenen Regelsätzen und Limits pro Site.
 - Sperre nach Fehlversuchen, Replay-Schutz für Codes, Fehlversuche fließen ins IDS; Benutzerliste mit 2FA-Reset, „überall abmelden“ und Sperren; Anmeldeprotokoll
 - **Kontoseite mit Self-Service** auf jeder geschützten Site (`/.sentinel/auth/me`): Authenticator-App auf ein neues Gerät umziehen (bestätigt mit dem aktuellen Code oder einem Wiederherstellungscode), zehn **Wiederherstellungscodes** erzeugen (auf der Anmeldeseite unter „Gerät nicht zur Hand?“ nutzbar), Passwort von Zugangskonten ändern, **auf allen Geräten abmelden**, letzte Anmeldungen und Änderungen mit IP und Gerät
 - Zugangskonten legen beim ersten Login ein **eigenes Passwort** fest (vom Admin gesetzte Passwörter gelten nur einmal); **„Passwort vergessen?“** per E-Mail-Link (einmalig, befristet, mit 2FA-Code falls eingerichtet; verrät nicht, ob ein Konto existiert)
+- **Ohne Passwort per E-Mail anmelden** (Magic Link, abschaltbar global und je Policy): Link oder Code aus der E-Mail, einmalig und befristet, auch an der Anmelde-Adresse des OIDC-Servers; ein vorhandener zweiter Faktor wird weiter verlangt; Zugangskonten auf Wunsch ganz ohne Passwort
 - Auch das Panel selbst akzeptiert auf Wunsch AD-Konten (Rolle aus Gruppen, 2FA Pflicht) und OAuth/OIDC-Konten (Rolle aus Gruppen) – lokale Konten bleiben als Notfallzugang
 - **API-Tokens fürs Panel** (`Authorization: Bearer spt_…`) für Automatisierung: Rolle höchstens die eigene, mit Ablaufdatum und „zuletzt benutzt“
 
@@ -130,6 +137,9 @@ Firewall mit eigenen Regelsätzen und Limits pro Site.
 - **Single Sign-on**: einmal anmelden, alle Sites unter einer Domain nutzen (Domain-Cookie, Abmelden überall), Gruppen und 2FA weiter pro Site geprüft
 - Kontoseite `/.sentinel/auth/me` (auch als JSON für Apps), Ratelimits pro angemeldetem Benutzer
 - **OIDC-Server**: Sentinel als Anmeldedienst (OpenID Provider) für Anwendungen wie Grafana, Nextcloud, Gitea, Proxmox oder Portainer – mit AD, Zugangskonten und OAuth-Anbietern als Quelle, zweitem Faktor, Gruppen pro Anwendung, PKCE, Zustimmungsseite, rotierenden Refresh-Tokens und Abmelden über alle Anwendungen. Die Anmeldung läuft über eine eigene Caddy-Site; das Panel bleibt intern (Handbuch Kapitel 7.14)
+- **Geräte-Freigabe**: Sites nur für bekannte Endgeräte – ein kleiner Dienst (`sentinel-device`, Windows-Dienst oder systemd, eine Datei, verteilbar z. B. mit Empirum) meldet sich regelmäßig über IPv4 und IPv6; Sentinel gibt die Absenderadresse für einige Minuten frei und sperrt sie danach von selbst. Pro Policy „nur Gerät“, „Gerät und Anmeldung“ oder „Gerät oder Anmeldung“, Gruppen pro Gerät, Geräte per Token anlegen oder per gemeinsamem Registrierungsschlüssel mit Freigabe im Panel, Hinweis bei geteilten Adressen (NAT) (Handbuch Kapitel 7.15, `client/README.md`)
+- **Firewall-Listen & Angreifer-Historie**: Sentinels Angreifer als Sperrlisten für nftables, iptables/ipset, firewalld, ufw, CrowdSec, Palo Alto, FortiGate, Check Point, Cisco, Sophos, Juniper, OPNsense, pfSense, MikroTik, Windows, nginx, HAProxy und pf – mit Schutz für DNS-Resolver und eigene Netze. Dazu die Historie aller Angreifer mit „Neu diese Woche“, Heatmap und Kampagnen (ein Botnetz als eine Gruppe), rund 3.100 Angriffsregeln mit CVE-Namen (Krawl), Erkennung von Forschungsscannern, Netz- und Blocklisten-Abfragen samt Missbrauchsmeldung auf dem IP-Steckbrief (Handbuch Kapitel 6.8–6.11)
+- **Passwortregeln**: häufige Passwörter (eingebaut, offline), eigene Sperrwörter und optional Have I Been Pwned per k-Anonymität, eigenem Spiegel oder lokaler Hash-Datei (Handbuch Kapitel 10.10)
 
 **Betrieb**
 - Verfügbarkeits-Monitore mit Statusbalken, Uptime (24 h/7 T/30 T), Antwortzeit, Schlüsselwort- und Statusprüfung; Alarm bei Ausfall und Wiederherstellung
@@ -260,6 +270,26 @@ ca.firma.local {
 }
 ```
 
+Sperrinformationen für Zertifikate von `tls internal` (Handbuch 8.8.1):
+
+```caddyfile
+intern.firma.local {
+	tls {
+		issuer internal_extended {
+			pki_url http://pki.firma.local
+			crl
+			ocsp
+			ca_issuers
+		}
+	}
+	reverse_proxy localhost:8080
+}
+
+http://pki.firma.local {
+	sentinel_pki
+}
+```
+
 ### Site-Login (AD, Zugangskonten, OAuth2/OIDC, Tokens)
 
 1. Anmeldemethode einrichten – eine oder mehrere:
@@ -267,9 +297,9 @@ ca.firma.local {
    - *Site-Login › Konten › Zugangskonto anlegen*: lokale Konten mit Gruppen und optionalem Ablaufdatum (das Passwort erzeugt Sentinel auf Wunsch).
    - *Site-Login › OAuth / OIDC*: öffentliche Panel-Adresse eintragen, Vorlage wählen (Microsoft Entra ID, Google, Keycloak …), beim Anbieter die angezeigte Redirect-URI `https://<panel>/oauth/callback` registrieren, Client-ID und -Secret eintragen, „Verbindung testen“.
 2. In der Policy der Site (Reiter *Anmeldung*) den Login einschalten, Anmeldemethoden wählen, erlaubte Gruppen eintragen, 2FA an/aus.
-3. Die Site muss die `sentinel`-Direktive haben. Login: `/.sentinel/auth/login`, Abmelden: `/.sentinel/auth/logout`, Kontoseite: `/.sentinel/auth/me` (mit `Accept: application/json` als JSON), Passwort vergessen: `/.sentinel/auth/reset`.
+3. Die Site muss die `sentinel`-Direktive haben. Login: `/.sentinel/auth/login`, Abmelden: `/.sentinel/auth/logout`, Kontoseite: `/.sentinel/auth/me` (mit `Accept: application/json` als JSON), Passwort vergessen: `/.sentinel/auth/reset`, Anmeldung per E-Mail: `/.sentinel/auth/magic`.
 4. Für Skripte: *Site-Login › Zugriffstokens* – Token einem Konto zuordnen und als `Authorization: Bearer sst_…` senden.
-5. Optional: *Site-Login › Self-Service* – „Passwort vergessen“ per E-Mail für Zugangskonten einschalten (SMTP unter *Einstellungen › Benachrichtigungen*).
+5. Optional: *Site-Login › Self-Service* – „Passwort vergessen“ und „Anmeldung per E-Mail“ (ohne Passwort) für Zugangskonten einschalten (SMTP unter *Einstellungen › Benachrichtigungen*).
 
 Umstieg von Traefik + Authelia: Sentinel setzt dieselben Header (`Remote-User`, `Remote-Groups`, `Remote-Name`, `Remote-Email`), Anwendungen mit Header-Anmeldung laufen also unverändert weiter. Was Authelia per Konfigurationsdatei erledigt (Zugriffsregeln pro Domain/Pfad, Gruppen, 2FA-Pflicht, Netz-Ausnahmen), steht hier in den Policies und Pfad-Regeln. WebAuthn/Passkeys und Duo-Push gibt es (noch) nicht – zweiter Faktor ist TOTP oder die MFA eines OAuth-Anbieters.
 
