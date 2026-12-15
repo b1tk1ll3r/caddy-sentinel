@@ -67,6 +67,29 @@ type RevocationInfo struct {
 	CRLValidity  string           `json:"crl_validity,omitempty"`
 	OCSPValidity string           `json:"ocsp_validity,omitempty"`
 	Handler      bool             `json:"handler"`
+	Intermediate *InterStatus     `json:"intermediate,omitempty"`
+}
+
+// InterStatus mirrors pkirev.InterStatus: the active intermediate and its
+// renewal by the app sentinel_pki.
+type InterStatus struct {
+	Managed      bool     `json:"managed"`
+	FromConfig   bool     `json:"from_config,omitempty"`
+	WantMode     string   `json:"want_mode"`
+	Serial       string   `json:"serial"`
+	SKI          string   `json:"ski"`
+	NotBefore    int64    `json:"not_before"`
+	NotAfter     int64    `json:"not_after"`
+	Mode         string   `json:"mode"`
+	CRL          []string `json:"crl"`
+	OCSP         []string `json:"ocsp"`
+	CAIssuers    []string `json:"ca_issuers"`
+	Matches      bool     `json:"matches"`
+	RenewAt      int64    `json:"renew_at,omitempty"`
+	CaddyRenewAt int64    `json:"caddy_renew_at"`
+	LastRotation int64    `json:"last_rotation,omitempty"`
+	LastError    string   `json:"last_error,omitempty"`
+	RootSKI      string   `json:"root_ski"`
 }
 
 func (ri *RevocationInfo) bySerial() map[string]Revocation {
@@ -164,6 +187,8 @@ type pkiRevView struct {
 	Editable     bool                     `json:"editable"`
 	Suggest      []string                 `json:"suggest"`
 	Hints        []string                 `json:"hints"`
+	// global option sentinel_pki › intermediate <ca> (nil: Caddy renews alone)
+	InterSpec *caddyx.IssuerSpec `json:"inter_spec,omitempty"`
 }
 
 func (s *Server) handlePKIRevocation(w http.ResponseWriter, r *http.Request) {
@@ -204,6 +229,9 @@ func (s *Server) handlePKIRevocation(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		v.Distribution, v.Default = pc.Distribution, pc.DefaultInternal
+		if sp, ok := pc.Intermediates[a.ID]; ok {
+			v.InterSpec = &sp
+		}
 		if h := pkiHints(pc, a.ID); h != nil {
 			v.Hints = h
 		}
@@ -214,6 +242,9 @@ func (s *Server) handlePKIRevocation(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, ac := range pc.ACME {
 			specs = append(specs, ac.Spec)
+		}
+		for _, sp := range pc.Intermediates {
+			specs = append(specs, sp)
 		}
 		for _, sp := range specs {
 			for _, u := range []string{sp.PKIURL, sp.OCSPURL} {
@@ -266,6 +297,10 @@ func pkiHints(pc caddyx.PKIConfig, ca string) []string {
 			l += " " + strings.Join(ac.Hosts, ", ")
 		}
 		users = append(users, user{l, ac.Spec})
+	}
+	for id, sp := range pc.Intermediates {
+		sp.CA = id
+		users = append(users, user{"Intermediate", sp})
 	}
 	for _, us := range users {
 		c := us.spec.CA
@@ -443,8 +478,8 @@ func colonSerial(hexs string) string {
 // optionally adds the distribution site.
 func (s *Server) handlePKISite(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Kind      string `json:"kind"` // site (tls internal) | acme (acme_server)
-		Host      string `json:"host"`
+		Kind      string `json:"kind"` // site (tls internal) | acme (acme_server) | intermediate (global sentinel_pki)
+		Host      string `json:"host"` // for intermediate: the CA id
 		Mode      string `json:"mode"`
 		PKIURL    string `json:"pki_url"`
 		OCSPURL   string `json:"ocsp_url"`
@@ -457,8 +492,12 @@ func (s *Server) handlePKISite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if req.Host == "" || strings.ContainsAny(req.Host, " \t\n") {
+	if req.Host == "" || strings.ContainsAny(req.Host, " \t\n{}") {
 		writeErr(w, 400, "Site wählen")
+		return
+	}
+	if req.Kind == "intermediate" && !validCAID(req.Host) {
+		writeErr(w, 400, "ungültige CA-ID")
 		return
 	}
 	if !caddyx.ValidRevMode(req.Mode) {
@@ -480,7 +519,7 @@ func (s *Server) handlePKISite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, ErrNotEditable.Error())
 		return
 	}
-	if req.Mode != caddyx.RevModeStandard {
+	if req.Mode != caddyx.RevModeStandard || req.Kind == "intermediate" {
 		// the issuer internal_extended belongs to the module as well
 		if err := revModuleCheck(r.Context(), t.Admin()); err != nil {
 			writeErr(w, 409, err.Error())
@@ -500,6 +539,22 @@ func (s *Server) handlePKISite(w http.ResponseWriter, r *http.Request) {
 	spec := caddyx.IssuerSpec{Mode: req.Mode, PKIURL: strings.TrimSpace(req.PKIURL), OCSPURL: strings.TrimSpace(req.OCSPURL), CAIssuers: req.CAIssuers}
 	changes := map[string]string{}
 	var file string
+	if req.Kind == "intermediate" {
+		// global options live in the main Caddyfile
+		file = info.MainRel
+		if _, ok := snap[file]; !ok && len(files) > 0 {
+			file = files[0]
+		}
+		out, ch, err := caddyx.SetIntermediate(snap[file], req.Host, spec)
+		if err != nil {
+			writeErr(w, 400, file+": "+err.Error())
+			return
+		}
+		if ch {
+			changes[file] = out
+		}
+		files = nil
+	}
 	for _, f := range files {
 		var out string
 		var ch bool
@@ -578,8 +633,11 @@ func (s *Server) handlePKISite(w http.ResponseWriter, r *http.Request) {
 	label := map[string]string{caddyx.RevModeStandard: "keine Sperrangaben", caddyx.RevModeNoRevAvail: "keine Sperrinformation (RFC 9608)",
 		caddyx.RevModeCRL: "Sperrliste (CRL)", caddyx.RevModeOCSP: "OCSP", caddyx.RevModeCRLOCSP: "Sperrliste und OCSP"}[req.Mode]
 	note := "Sperrinformation " + req.Host + ": " + label
-	if req.Kind == "acme" {
+	switch req.Kind {
+	case "acme":
 		note = "Sperrinformation ACME-Server " + req.Host + ": " + label
+	case "intermediate":
+		note = "Sperrinformation Intermediates der CA " + req.Host + ": " + label
 	}
 	w.Header().Set(auditOutcomeHeader, note)
 	res, err := s.e.Apply(r.Context(), inst, ApplyRequest{Files: changes, Base: base, Note: note}, userFrom(r).Username)
@@ -678,6 +736,9 @@ func readBackSpec(kind, changed, orig, host string, implicit bool) (caddyx.Issue
 	if kind == "acme" {
 		return caddyx.ACMEServerSpec(src, host)
 	}
+	if kind == "intermediate" {
+		return caddyx.IntermediateSpec(src, host)
+	}
 	return caddyx.SiteIssuer(src, host, implicit)
 }
 
@@ -733,6 +794,19 @@ func (s *Server) ensurePKISite(ctx context.Context, t CaddyTarget, info *TargetI
 	}
 	changes[main] = out
 	return nil
+}
+
+// validCAID: Caddy CA ids as they appear in URLs and the Caddyfile.
+func validCAID(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 func init() {

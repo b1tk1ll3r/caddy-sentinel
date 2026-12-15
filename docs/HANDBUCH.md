@@ -98,6 +98,7 @@ in der [README](../README.md).
   - [8.8 Interne CA](#88-interne-ca)
     - [8.8.1 Sperrinformationen: RFC 9608, CRL und OCSP](#881-sperrinformationen-rfc-9608-crl-und-ocsp)
     - [8.8.2 Sperrangaben für Zertifikate per ACME (`acme_server_extended`)](#882-sperrangaben-für-zertifikate-per-acme-acme_server_extended)
+    - [8.8.3 Intermediates mit Sperrangaben](#883-intermediates-mit-sperrangaben)
   - [8.9 TLS & Verschlüsselung (Post-Quanten, ML-KEM)](#89-tls--verschlüsselung-post-quanten-ml-kem)
 - [9. Mehrere Caddy-Server](#9-mehrere-caddy-server)
   - [9.1 Grundprinzip](#91-grundprinzip)
@@ -3320,10 +3321,75 @@ openssl ocsp -issuer inter.pem -cert leaf.pem -url http://pki.firma.lan/ocsp/loc
 **Grenzen:**
 
 - Zertifikate von Caddys eigenem `acme_server` enthalten keine Sperrangaben. Dafür gibt es `acme_server_extended` (8.8.2).
-- Intermediates selbst lassen sich nicht sperren: Für eine Sperrliste der Root bräuchte der Root-Schlüssel einen eigenen, abgesicherten Betrieb. Gegen ein kompromittiertes Intermediate hilft, es zu erneuern und die Root neu zu verteilen.
+- Caddys eigene Intermediates enthalten keine Sperrangaben. Wenn Sentinel die Intermediates erneuert, tragen sie welche, und frühere Intermediates lassen sich sperren (8.8.3).
 - Sites, die ihr Zertifikat nur über die globale Option `local_certs` beziehen, brauchen für Sperrangaben einen eigenen tls-Block.
 - Wer welchen Teil der PKI verantwortet und wie lange Zertifikate gelten, gehört in ein PKI-Konzept. Das Sperr-Modul allein weist keine normgerechte PKI nach.
 
+
+#### 8.8.3 Intermediates mit Sperrangaben
+
+Caddy erzeugt und erneuert das Intermediate einer CA selbst, und zwar immer ohne Sperrangaben. Prüft ein Client die ganze Kette, findet er für das Intermediate keine Sperrliste. Er meldet dann „Sperrstatus unbekannt“ (`CRYPT_E_NO_REVOCATION_CHECK`). Browser übergehen das meist. Strenge Clients lehnen ab, z. B. .NET mit `X509RevocationMode.Online` oder `certutil -verify -urlfetch`. Die Root selbst prüft kein Client.
+
+Mit der globalen Option `sentinel_pki` übernimmt Sentinel die Intermediates einer CA:
+
+```caddyfile
+{
+	pki {
+		ca windows_ca {
+			name "Firma ACME"
+			intermediate_lifetime 365d
+			renewal_window_ratio 0.5
+		}
+	}
+
+	sentinel_pki {
+		intermediate windows_ca {
+			pki_url http://cdp.firma.lan   # Sperrliste und Zertifikat der Root
+			crl
+			ca_issuers
+			# ocsp oder ocsp_server http://ocsp.firma.lan/ocsp/{ca}
+			# lifetime 365d                (Standard: intermediate_lifetime der CA)
+		}
+	}
+}
+```
+
+**Im Panel:** *Interne CA*, Abschnitt „Sperrinformationen“, Tabelle „Intermediate dieser CA“, dann „Ändern“. Empfohlen ist „Sperrliste (CRL)“. Sentinel schreibt die Option in die globalen Optionen der Haupt-Caddyfile und legt die Verteilpunkt-Site an, falls es sie noch nicht gibt.
+
+**Was passiert:**
+
+- **Sofort:** Enthält das aktive Intermediate nicht die eingestellten Angaben, erzeugt Sentinel ein neues.
+  - Es wird mit dem Root-Schlüssel signiert und entspricht Caddys Vorlage: gleicher Name, P-256, `pathlen 0`, keyCertSign/cRLSign.
+  - Dazu kommen Verweise auf die Sperrliste der Root (`/crl/<ca>/<Root-SKI>.crl`), auf Wunsch auf OCSP und auf das Root-Zertifikat (AIA).
+  - Sentinel legt es dort ab, wo Caddy es lädt (`pki/authorities/<ca>/intermediate.*`), und Caddy signiert ab sofort damit. Das gilt für `tls internal`, `acme_server` und `acme_server_extended`, ein Reload ist nicht nötig.
+- **Später:** Sentinel erneuert das Intermediate rechtzeitig, bevor Caddys eigene Wartung es tun würde (abhängig von `renewal_window_ratio` und `maintenance_interval`). Deshalb erzeugt Caddy nie ein Intermediate ohne Sperrangaben. Laufen mehrere Caddy-Instanzen auf demselben Speicher, übernimmt eine das Intermediate, das eine andere schon erneuert hat.
+- **Bestehende Zertifikate** bleiben gültig. Das bisherige Intermediate bewahrt Sentinel auf, seine Sperrliste wird weiter ausgeliefert. Clients erhalten die neue Kette mit der nächsten Erneuerung.
+- **OCSP:** Die Root beantwortet Anfragen nach Intermediates, die Sentinel kennt, also nach dem neuen und dem jeweils abgelösten.
+
+**Jetzt erneuern:** Der Knopf in derselben Tabelle erzeugt sofort ein neues Intermediate, z. B. nach dem Verdacht, dass ein Schlüssel abhandengekommen ist. Admin-API: `POST /sentinel/pki/<ca>/intermediate/renew`.
+
+**Früheres Intermediate sperren:** In *Intermediate-Verlauf* hat jedes abgelöste, noch gültige Intermediate den Knopf „Sperren“. Es landet dann auf der Sperrliste der Root, und die OCSP-Antwort lautet „gesperrt“. Alle Zertifikate, die dieses Intermediate signiert hat, gelten danach für Clients mit Kettenprüfung als gesperrt. Das aktive Intermediate lässt sich nicht sperren: Erst erneuern, dann das alte sperren.
+
+**Zurück zu Caddy:** „Keine Angabe“ entfernt den Eintrag. Das aktive Intermediate bleibt bis zu seiner normalen Erneuerung, danach erzeugt Caddy wieder eines ohne Sperrangaben.
+
+**Prüfen mit OpenSSL:**
+
+```bash
+openssl x509 -in inter.pem -noout -ext crlDistributionPoints,authorityInfoAccess
+curl -s <CRL-Adresse des Leafs> | openssl crl -inform der -out leaf.crl.pem
+curl -s <CRL-Adresse des Intermediates> | openssl crl -inform der -out inter.crl.pem
+openssl verify -CAfile root.pem -untrusted inter.pem -CRLfile leaf.crl.pem -CRLfile inter.crl.pem -crl_check_all leaf.pem
+openssl ocsp -issuer root.pem -cert inter.pem -url http://ocsp.firma.lan/ocsp/<ca> -CAfile root.pem
+```
+
+Unter Windows: `certutil -verify -urlfetch leaf.cer` prüft jedes Glied der Kette.
+
+**Voraussetzungen und Grenzen:**
+
+- Der Root-Schlüssel muss für Caddy lesbar sein, so wie für Caddys eigene Erneuerung auch. Kommt das Intermediate aus der Konfiguration (`pki › ca › intermediate`), lehnt Sentinel ab, denn das erneuert auch Caddy nicht.
+- Die Root braucht eine Schlüsselkennung (Subject Key Identifier). Von Caddy oder mit üblichen OpenSSL-Aufrufen erzeugte Roots haben eine.
+- `no_rev_avail` (RFC 9608) gilt nur für End-Zertifikate und ist hier nicht erlaubt.
+- Sentinel greift dafür auf interne Felder von Caddys PKI-Modul zu. Passt eine künftige Caddy-Version nicht mehr, startet die Konfiguration mit einer klaren Fehlermeldung, statt still falsch zu arbeiten.
 
 ### 8.9 TLS & Verschlüsselung (Post-Quanten, ML-KEM)
 

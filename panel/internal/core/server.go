@@ -155,6 +155,8 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/pki/{ca}/revocation", s.auth(s.handlePKIRevocation))
 	m.HandleFunc("POST /api/pki/{ca}/revoke", s.auth(s.handlePKIRevoke))
 	m.HandleFunc("POST /api/pki/{ca}/unrevoke", s.auth(s.handlePKIUnrevoke))
+	m.HandleFunc("POST /api/pki/{ca}/intermediate/renew", s.auth(s.handlePKIInterRenew))
+	m.HandleFunc("POST /api/pki/{ca}/intermediate/revoke", s.auth(s.handlePKIInterRevoke))
 	m.HandleFunc("GET /api/pki/{ca}/crl/{ski}", s.auth(s.handlePKICRL))
 	m.HandleFunc("POST /api/pki/site", s.auth(s.handlePKISite))
 	m.HandleFunc("GET /api/backup", s.admin(s.handleBackup))

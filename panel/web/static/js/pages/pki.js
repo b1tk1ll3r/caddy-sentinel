@@ -23,6 +23,12 @@ const REV_MODE = {
   ocsp: ['ok', 'OCSP', 'Das Zertifikat verweist auf den OCSP-Responder. Clients fragen den Status einzeln ab; Caddy heftet die Antwort selbst an (Stapling).'],
   'crl+ocsp': ['ok', 'CRL + OCSP', 'Sperrliste und OCSP: Clients nutzen, was sie können. Caddy heftet die OCSP-Antwort an und tauscht ein gesperrtes eigenes Zertifikat von selbst aus.'],
 };
+const INTER_TIP = {
+  crl: 'Das Intermediate verweist auf die Sperrliste der Root. Clients mit Prüfung der ganzen Kette (Windows, .NET, certutil -urlfetch) finden damit einen Status statt „unbekannt“.',
+  ocsp: 'Das Intermediate verweist auf den OCSP-Responder; die Root beantwortet die Frage nach dem Intermediate.',
+  'crl+ocsp': 'Sperrliste der Root und OCSP – Clients nutzen, was sie können.',
+  standard: 'Caddy erneuert das Intermediate wieder selbst, ohne Sperrangaben.',
+};
 const REV_INFO = { norevavail: ['info', 'RFC 9608'], crl: ['ok', 'CRL'], ocsp: ['ok', 'OCSP'], 'crl+ocsp': ['ok', 'CRL + OCSP'] };
 const REASONS = [
   [1, 'Schlüssel kompromittiert (keyCompromise)', 'Der private Schlüssel ist abhandengekommen oder könnte bekannt sein.'],
@@ -75,6 +81,7 @@ function left(unix) {
   return h >= 1 ? Math.floor(h) + ' Std.' : Math.max(1, Math.floor(s / 60)) + ' Min.';
 }
 
+const colonSer = (s) => { s = (s || '').replace(/:/g, '').toUpperCase(); if (s.length % 2) s = '0' + s; return s.replace(/(..)(?=.)/g, '$1:'); };
 const shortFp = (fp) => fp ? fp.slice(0, 16).replace(/(..)(?=.)/g, '$1:').toUpperCase() + '…' : '';
 const fullFp = (fp) => fp.replace(/(..)(?=.)/g, '$1:').toUpperCase();
 
@@ -170,16 +177,19 @@ export async function render(root, _p, scope, q) {
           el('td', null, e.policy ? el('code', null, JSON.stringify(e.policy)) : el('span.muted', null, 'keine Einschränkung'))))))) :
         el('p.muted', null, 'Diese CA stellt keine Zertifikate per ACME aus (kein ', el('code', null, 'acme_server'), ' in der laufenden Konfiguration). Zertifikate aus ', el('code', null, 'tls internal'), ' erscheinen trotzdem unten.')),
       panel('Intermediate-Verlauf', el('div.table-wrap', null, el('table', null,
-        el('thead', null, el('tr', null, el('th', null, 'Intermediate'), el('th', null, 'Status'), el('th', null, 'Gültig von'), el('th', null, 'Gültig bis'), el('th.num', null, 'Ausgestellt'), el('th', null, ''))),
+        el('thead', null, el('tr', null, el('th', null, 'Intermediate'), el('th', null, 'Status'), el('th', null, 'Sperrinfo'), el('th', null, 'Gültig von'), el('th', null, 'Gültig bis'), el('th.num', null, 'Ausgestellt'), el('th', null, ''))),
         el('tbody', null, a.intermediates.map(i => {
           const [k, label] = CA_STATUS[i.status] || ['', i.status];
           return el('tr', null,
             el('td', null, el('div', null, i.subject, i.active ? el('span.badge.ok', { style: { marginLeft: '8px' } }, 'aktiv') : null), el('small.mono', null, shortFp(i.fingerprint))),
-            el('td', null, i.active || i.status === 'expired' ? el('span.badge.' + k, null, label) : el('span.badge', { title: 'Noch gültig, Caddy signiert aber nicht mehr damit' }, 'abgelöst')),
+            el('td', null, i.revoked ? el('span.badge.bad', { title: REASON_LABEL[i.revoke_code] || '' }, 'gesperrt') : i.active || i.status === 'expired' ? el('span.badge.' + k, null, label) : el('span.badge', { title: 'Noch gültig, Caddy signiert aber nicht mehr damit' }, 'abgelöst')),
+            el('td', null, revBadge(i.rev_info)),
             el('td.nowrap', null, fmtDateTime(i.not_before * 1000)),
             el('td.nowrap', null, fmtDateTime(i.not_after * 1000)),
             el('td.num', null, i.issued ? el('a', { href: '#', onclick: (ev) => { ev.preventDefault(); f.intermediate = i.fingerprint; f.offset = 0; loadIssued(); issuedBody.scrollIntoView({ behavior: 'smooth' }); } }, fmtInt(i.issued)) : '0'),
-            el('td', null, el('button.btn.sm', { onclick: () => download(`${a.id}-intermediate-${i.fingerprint.slice(0, 8)}.crt`, i.pem) }, 'PEM')));
+            el('td.right.nowrap', null, el('button.btn.sm', { onclick: () => download(`${a.id}-intermediate-${i.fingerprint.slice(0, 8)}.crt`, i.pem) }, 'PEM'),
+              !i.active && !i.revoked && i.status !== 'expired' && can('config') && a.revocation?.module
+                ? el('button.btn.sm.danger', { style: { marginLeft: '6px' }, title: 'Auf die Sperrliste der Root setzen', onclick: () => interRevokeDialog(a, i) }, 'Sperren') : null));
         }))))),
       revBody,
       issuedBody);
@@ -262,6 +272,7 @@ export async function render(root, _p, scope, q) {
           el('td', null, revAddrs(ac.spec, a.id)),
           el('td', null, goDur(ac.spec.lifetime) || el('span.muted', null, '12h (Standard)')),
           editable ? el('td.right', null, el('button.btn.sm', { disabled: ac.spec.custom || !ac.hosts.length, title: ac.spec.custom ? 'Eigene Adressen – im Editor ändern' : !ac.hosts.length ? 'ACME-Server ohne Host-Matcher – im Editor ändern' : '', onclick: () => siteDialog(a, ac, v, 'acme') }, 'Ändern')) : null))))) : null,
+      ri.module && ri.intermediate ? interSection(a, ri.intermediate, v, editable) : null,
       el('h4', { style: { margin: '4px 0 0' } }, 'Verteilpunkte'),
       v.distribution.length ? el('div.table-wrap', null, el('table', null,
         el('thead', null, el('tr', null, el('th', null, 'Adresse'), el('th', null, 'Listener'), el('th', null, 'CRL gültig'), el('th', null, 'OCSP gültig'))),
@@ -311,6 +322,7 @@ export async function render(root, _p, scope, q) {
   function siteDialog(a, st, v, kind = 'site') {
     const host = st.hosts[0];
     const acmeKind = kind === 'acme';
+    const interKind = kind === 'intermediate';
     const f = {
       mode: st.spec.mode, pki_url: st.spec.pki_url || v.suggest[0] || '', ocsp_url: st.spec.ocsp_url || '',
       ca_issuers: st.spec.mode === 'standard' ? true : !!st.spec.ca_issuers, add_site: true,
@@ -330,14 +342,17 @@ export async function render(root, _p, scope, q) {
     });
     const urlInput = (key, ph) => el('input', { value: f[key], list: 'pki-url-suggest', placeholder: ph, oninput: (e) => { f[key] = e.target.value.trim(); preview = null; }, onchange: () => draw() });
     const draw = () => mount(body,
-      acmeKind
+      interKind
+        ? el('p', { style: { margin: 0 } }, 'Gilt für die Intermediates der CA ', el('b.mono', null, host), '. Sentinel erzeugt gleich nach dem Übernehmen ein neues Intermediate mit diesen Angaben – signiert von der Root, Sperrliste und OCSP-Antworten kommen von der Root. Danach erneuert Sentinel das Intermediate selbst, kurz bevor Caddy es tun würde. Bereits ausgestellte Zertifikate bleiben gültig; neue erhalten die neue Kette.')
+      : acmeKind
         ? el('p', { style: { margin: 0 } }, 'Gilt für alle Zertifikate, die Clients künftig über den ACME-Server von ', el('b.mono', null, host), ' beziehen. Bereits ausgestellte Zertifikate behalten ihre Angaben bis zur Erneuerung. Aus ', el('code', null, 'acme_server'), ' wird dabei ', el('code', null, 'acme_server_extended'), ' – gleiche Optionen, gleiche Datenbank, ACME-Konten bleiben.')
         : el('p', { style: { margin: 0 } }, 'Gilt für den ganzen Site-Block von ', el('b.mono', null, host), '. Caddy stellt danach sofort neue Zertifikate mit diesen Angaben aus.'),
-      el('div.stack', { role: 'radiogroup' }, ['norevavail', 'crl+ocsp', 'crl', 'ocsp', 'standard'].map(m => {
-        const [, label, tip] = REV_MODE[m];
+      el('div.stack', { role: 'radiogroup' }, (interKind ? ['crl', 'crl+ocsp', 'ocsp', 'standard'] : ['norevavail', 'crl+ocsp', 'crl', 'ocsp', 'standard']).map(m => {
+        const [, label, tip0] = REV_MODE[m];
+        const tip = interKind ? INTER_TIP[m] : tip0;
         return el('label.row', { style: { alignItems: 'flex-start', gap: '8px', cursor: 'pointer' } },
           el('input', { type: 'radio', name: 'revmode', checked: f.mode === m, onchange: () => { f.mode = m; preview = null; draw(); } }),
-          el('div', null, el('b', null, label), m === 'crl+ocsp' ? el('span.badge.ok', { style: { marginLeft: '6px' } }, 'empfohlen, wenn gesperrt werden soll') : m === 'norevavail' ? el('span.badge.info', { style: { marginLeft: '6px' } }, 'empfohlen für kurze Laufzeiten') : null,
+          el('div', { style: { flex: '1', minWidth: '0' } }, el('b', null, label), interKind ? (m === 'crl' ? el('span.badge.ok', { style: { marginLeft: '6px' } }, 'empfohlen') : null) : m === 'crl+ocsp' ? el('span.badge.ok', { style: { marginLeft: '6px' } }, 'empfohlen, wenn gesperrt werden soll') : m === 'norevavail' ? el('span.badge.info', { style: { marginLeft: '6px' } }, 'empfohlen für kurze Laufzeiten') : null,
             el('div', null, el('small.muted', null, m === 'standard' && acmeKind ? 'Wie bisher: Zertifikate enthalten keine Sperrangaben.' : tip))));
       })),
       needURL() ? el('div.stack', null,
@@ -348,7 +363,7 @@ export async function render(root, _p, scope, q) {
         hasOCSP() ? toggle(f.ocsp_own, (x) => { f.ocsp_own = x; if (x && !f.ocsp_url) f.ocsp_url = f.pki_url.replace(/\/\/(cdp|pki|crl)\./, '//ocsp.'); preview = null; draw(); }, 'OCSP unter eigener Adresse (z. B. http://ocsp.firma.lan)') : null,
         hasOCSP() && f.ocsp_own ? el('label.field', null, el('span', null, 'Adresse für OCSP'), urlInput('ocsp_url', 'http://ocsp.firma.lan'),
           el('small', null, 'Im Zertifikat steht dann ', el('code', null, (f.ocsp_url || 'http://ocsp.firma.lan') + '/ocsp/' + a.id), '.')) : null,
-        toggle(f.ca_issuers, (x) => { f.ca_issuers = x; preview = null; draw(); }, 'Adresse des Ausstellerzertifikats aufnehmen (AIA) – Clients können eine unvollständige Kette selbst ergänzen'),
+        toggle(f.ca_issuers, (x) => { f.ca_issuers = x; preview = null; draw(); }, interKind ? 'Adresse des Root-Zertifikats aufnehmen (AIA)' : 'Adresse des Ausstellerzertifikats aufnehmen (AIA) – Clients können eine unvollständige Kette selbst ergänzen'),
         toggle(f.add_site, (x) => { f.add_site = x; preview = null; draw(); }, 'Verteilpunkt-Sites anlegen, falls es sie noch nicht gibt'),
         (f.pki_url.startsWith('https://') || (f.ocsp_own && f.ocsp_url.startsWith('https://'))) ? el('div.callout.warn', null, 'HTTPS ist für Sperrinformationen unüblich: Ein Client müsste dafür erst dem Zertifikat des Verteilpunkts vertrauen.') : null) : null,
       f.mode === 'norevavail' ? el('div.callout', null, 'Zertifikate mit RFC 9608 lassen sich nicht wirksam sperren – Sicherheit entsteht durch die kurze Laufzeit (', st.spec.lifetime || '12h', '). Für längere Laufzeiten besser CRL + OCSP.') : null,
@@ -358,7 +373,7 @@ export async function render(root, _p, scope, q) {
           ? el('div.callout.bad', null, 'Caddy lehnt die Änderung ab: ', preview.validation.error || (preview.validation.diagnostics || []).map(x => x.message).join('; '))
           : preview.changed ? el('div.callout.ok', null, 'Caddy hat die geänderte Konfiguration geprüft – sie ist gültig.') : null) : null);
     draw();
-    modal((acmeKind ? 'Sperrangaben ACME-Server: ' : 'Sperrangaben: ') + host, body, {
+    modal((interKind ? 'Sperrangaben Intermediate: CA ' : acmeKind ? 'Sperrangaben ACME-Server: ' : 'Sperrangaben: ') + host, body, {
       wide: true,
       actions: [{ label: 'Abbrechen' },
         {
@@ -377,10 +392,67 @@ export async function render(root, _p, scope, q) {
               errToast(new Error('Caddy hat die Konfiguration abgelehnt – nichts geändert'));
               return false;
             }
-            toast(r.changed ? (acmeKind ? `ACME-Server ${host}: ${REV_MODE[f.mode][1]} – gilt für neue Zertifikate` : `${host}: ${REV_MODE[f.mode][1]} – neue Zertifikate folgen gleich`) : 'Nichts zu ändern', 'ok');
+            toast(r.changed ? (interKind ? (f.mode === 'standard' ? `CA ${host}: Caddy erneuert das Intermediate wieder selbst` : `CA ${host}: neues Intermediate mit ${REV_MODE[f.mode][1]} folgt in wenigen Sekunden`) : acmeKind ? `ACME-Server ${host}: ${REV_MODE[f.mode][1]} – gilt für neue Zertifikate` : `${host}: ${REV_MODE[f.mode][1]} – neue Zertifikate folgen gleich`) : 'Nichts zu ändern', 'ok');
             setTimeout(() => load().catch(() => { }), 2500);
           },
         }],
+    });
+  }
+
+  // the intermediate: what it carries, who renews it, when
+  function interSection(a, it, v, editable) {
+    const spec = v.inter_spec || { mode: 'standard' };
+    const rows = [['CRL', it.crl], ['OCSP', it.ocsp], ['AIA', it.ca_issuers]].filter(([, l]) => l && l.length);
+    const renew = it.managed ? (it.matches ? it.renew_at : 0) : it.caddy_renew_at;
+    return el('div.stack', null,
+      el('h4', { style: { margin: '4px 0 0' } }, 'Intermediate dieser CA'),
+      it.last_error ? el('div.callout.bad', null, 'Erneuern fehlgeschlagen: ', it.last_error) : null,
+      it.managed && !it.matches && !it.last_error ? el('div.callout', null, 'Das aktive Intermediate enthält noch nicht die gewünschten Angaben – Sentinel erzeugt gleich ein neues (spätestens in einer Minute).') : null,
+      it.from_config ? el('div.callout.warn', null, 'Das Intermediate kommt aus der Konfiguration (pki › ca › intermediate). Weder Caddy noch Sentinel erneuern es.') : null,
+      el('div.table-wrap', null, el('table', null,
+        el('thead', null, el('tr', null, el('th', null, 'Aktives Intermediate'), el('th', null, 'Sperrangaben'), el('th', null, 'Adressen'), el('th', null, 'Erneuerung'), editable || can('config') ? el('th') : null)),
+        el('tbody', null, el('tr', null,
+          el('td', null, el('small.mono', { title: 'Seriennummer' }, colonSer(it.serial).slice(0, 23) + '…'), el('div', null, el('small.muted', null, 'bis ' + fmtDateTime(it.not_after * 1000)))),
+          el('td', null, revBadge(it.mode), el('div', null, el('small.muted', null, it.managed ? 'Sentinel erneuert' : 'Caddy erneuert (ohne Sperrangaben)'))),
+          el('td', null, rows.length ? rows.flatMap(([k, l]) => l.map(u => el('div', null, el('small.muted', null, k + ' '), el('small.mono', { title: u + ' – klicken zum Kopieren', style: { cursor: 'copy' }, onclick: () => copy(u) }, u.replace(/([0-9a-f]{8})[0-9a-f]{16,}/, '$1…'))))) : el('span.muted', null, '–')),
+          el('td.nowrap', null, renew ? fmtDateTime(renew * 1000) : it.managed ? 'gleich' : '–',
+            it.managed ? el('div', null, el('small.muted', { title: 'Sentinel erneuert vorher, damit Caddy kein Intermediate ohne Sperrangaben erzeugt' }, 'Caddy wäre: ' + fmtDateTime(it.caddy_renew_at * 1000))) : null),
+          editable || can('config') ? el('td.right.nowrap', null,
+            editable ? el('button.btn.sm', { disabled: spec.custom, title: spec.custom ? 'Eigene Adressen – im Editor ändern' : '', onclick: () => siteDialog(a, { hosts: [a.id], spec }, v, 'intermediate') }, 'Ändern') : null,
+            can('config') && !it.from_config ? el('button.btn.sm', { style: { marginLeft: '6px' }, onclick: () => interRenew(a, it) }, 'Jetzt erneuern') : null) : null)))),
+      el('small.muted', null, 'Prüft ein Client die ganze Kette (z. B. Windows mit Sperrprüfung, .NET, ', el('code', null, 'certutil -verify -urlfetch'), '), braucht auch das Intermediate einen Verweis auf eine Sperrliste – sonst meldet er „Sperrstatus unbekannt“. Die Root selbst wird nie geprüft.'));
+  }
+
+  async function interRenew(a, it) {
+    const ok = await confirmDialog('Neues Intermediate erzeugen?',
+      `Caddy signiert ab sofort mit einem neuen Intermediate${it.managed ? ' (mit den eingestellten Sperrangaben)' : ' – ohne Sperrangaben, solange unter „Ändern“ keine eingestellt sind'}. Bereits ausgestellte Zertifikate bleiben gültig; das bisherige Intermediate bleibt mit seiner Sperrliste erhalten.`, 'Erneuern');
+    if (!ok) return;
+    try {
+      await post(`/pki/${encodeURIComponent(a.id)}/intermediate/renew`, {});
+      toast('Neues Intermediate aktiv', 'ok');
+      await load();
+    } catch (e) { errToast(e); }
+  }
+
+  function interRevokeDialog(a, i) {
+    const f = { reason: 4, note: '' };
+    const body = el('div.stack');
+    const draw = () => mount(body,
+      el('p', { style: { margin: 0 } }, 'Intermediate ', el('b', null, i.subject), ' (', el('span.mono', null, shortFp(i.fingerprint)), ') auf die Sperrliste der Root setzen. Das lässt sich nicht zurücknehmen.'),
+      el('div.callout.warn', null, 'Alle Zertifikate, die dieses Intermediate signiert hat', i.issued ? ` (${fmtInt(i.issued)})` : '', ', gelten danach für Clients mit Prüfung der Kette als gesperrt – auch noch gültige. Erst sperren, wenn diese Clients neue Zertifikate haben.'),
+      !a.revocation?.intermediate?.crl?.length && !a.revocation?.intermediate?.ocsp?.length ? el('div.callout', null, 'Das aktive Intermediate verweist noch auf keine Sperrliste der Root. Damit Clients die Sperre sehen, unter „Intermediate dieser CA“ Sperrangaben einstellen.') : null,
+      el('label.field', null, el('span', null, 'Grund'),
+        select(REASONS.filter(([c]) => c !== 6).map(([k, l]) => [String(k), l]), String(f.reason), (x) => { f.reason = Number(x); draw(); })),
+      el('label.field', null, el('span', null, 'Notiz (optional)'), el('input', { value: f.note, maxlength: 500, oninput: (e) => { f.note = e.target.value; } })));
+    draw();
+    modal('Intermediate sperren', body, {
+      actions: [{ label: 'Abbrechen' }, {
+        label: 'Sperren', kind: 'danger', onClick: async () => {
+          await post(`/pki/${encodeURIComponent(a.id)}/intermediate/revoke`, { serial: i.serial, reason: f.reason, note: f.note });
+          toast('Intermediate gesperrt', 'ok');
+          await load();
+        },
+      }],
     });
   }
 

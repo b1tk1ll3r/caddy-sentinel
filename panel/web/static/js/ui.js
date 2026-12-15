@@ -177,7 +177,9 @@ export function fmtPct(x) { return nf1.format((x || 0) * 100) + ' %'; }
 const dtf = new Intl.DateTimeFormat('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const tf = new Intl.DateTimeFormat('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 export const fmtTime = (ms) => tf.format(new Date(ms));
-export const fmtDateTime = (ms) => dtf.format(new Date(ms));
+const dtfY = new Intl.DateTimeFormat('de-DE', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+// the year only when it is not the current one (expiry dates, old entries)
+export const fmtDateTime = (ms) => { const d = new Date(ms); return (d.getFullYear() === new Date().getFullYear() ? dtf : dtfY).format(d); };
 
 export function fmtAgo(ms) {
   const s = Math.round((Date.now() - ms) / 1000);

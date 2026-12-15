@@ -2,6 +2,26 @@
 
 Format: je Version ein Abschnitt `## vX.Y.Z`; der Release-Workflow übernimmt ihn als Release-Notizen.
 
+## v1.9.3
+
+Intermediates mit Sperrangaben. Handbuch Kapitel 8.8.3.
+
+### Neu
+
+- **Globale Option `sentinel_pki { intermediate <ca> { … } }`:** Sentinel erzeugt und erneuert die Intermediates einer CA selbst, mit Verweis auf die Sperrliste der Root sowie auf Wunsch auf OCSP und AIA. Clients mit Kettenprüfung (Windows, .NET, `certutil -urlfetch`) melden dann nicht mehr „Sperrstatus unbekannt“.
+  - Sentinel erneuert sofort, wenn das aktive Intermediate die Angaben nicht trägt. Danach erneuert es rechtzeitig vor Caddys eigener Wartung, so dass Caddy nie ein Intermediate ohne Sperrangaben erzeugt.
+  - Das neue Intermediate gilt ohne Reload für `tls internal`, `acme_server` und `acme_server_extended`. Bestehende Zertifikate bleiben gültig, das alte Intermediate bewahrt Sentinel samt Sperrliste auf.
+- **Sperrliste und OCSP der Root:** Sie führen gesperrte Intermediates. Die Root beantwortet OCSP-Anfragen nach dem aktiven und dem abgelösten Intermediate.
+- **Panel, *Interne CA*:**
+  - Neue Tabelle „Intermediate dieser CA“ zeigt Angaben, Adressen und den nächsten Erneuerungstermin (auch den, den Caddy hätte), dazu „Ändern“ (mit Vorschau) und „Jetzt erneuern“.
+  - Im *Intermediate-Verlauf* stehen die Sperrinfo und „Sperren“ für abgelöste Intermediates.
+  - Frühere Intermediates aus dem Archiv des Sperr-Moduls erscheinen im Verlauf.
+- **Admin-API:** `POST /sentinel/pki/<ca>/intermediate/renew`. Der Status enthält jetzt den Abschnitt `intermediate`, Sperren des aktiven Intermediates oder der Root lehnt die API ab (409).
+
+### Geändert
+
+- Datumsangaben im Panel zeigen das Jahr, wenn es nicht das laufende ist. Im Intermediate-Verlauf sahen „gültig von“ und „gültig bis“ sonst gleich aus.
+
 ## v1.9.2
 
 ### Behoben

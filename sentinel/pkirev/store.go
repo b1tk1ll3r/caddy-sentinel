@@ -81,6 +81,7 @@ type Issued struct {
 	NotAfter  int64    `json:"not_after"`
 	Names     []string `json:"names,omitempty"`
 	Ext       string   `json:"ext,omitempty"` // norevavail | crl | ocsp | crl+ocsp | ""
+	CA        bool     `json:"ca,omitempty"`  // an intermediate, issued by the root
 }
 
 type revFile struct {
@@ -136,6 +137,11 @@ type caState struct {
 	ocsps        map[string]*ocspEntry
 
 	stats Stats
+
+	// intermediates (app sentinel_pki)
+	interPol     *IntermediatePolicy
+	interLast    time.Time
+	interLastErr string
 }
 
 // Stats counts requests since the start of the process.

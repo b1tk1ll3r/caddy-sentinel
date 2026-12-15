@@ -69,6 +69,8 @@ type PKIConfig struct {
 	Distribution []PKIDistribution `json:"distribution"`
 	// the catch-all policy uses the internal CA (global local_certs)
 	DefaultInternal bool `json:"default_internal,omitempty"`
+	// global option sentinel_pki: intermediates with revocation information, by CA
+	Intermediates map[string]IssuerSpec `json:"intermediates"`
 }
 
 func durString(v any) string {
@@ -297,7 +299,26 @@ func specFromJSON(m map[string]any) (string, IssuerSpec) {
 // PKIAudit reads the sites of the internal CA and the distribution points
 // from Caddy's JSON configuration.
 func PKIAudit(cfg json.RawMessage) PKIConfig {
-	out := PKIConfig{Sites: []PKISite{}, ACME: []PKIACME{}, Distribution: []PKIDistribution{}}
+	out := PKIConfig{Sites: []PKISite{}, ACME: []PKIACME{}, Distribution: []PKIDistribution{}, Intermediates: map[string]IssuerSpec{}}
+	var sp struct {
+		Apps struct {
+			SentinelPKI struct {
+				Intermediates map[string]map[string]any `json:"intermediates"`
+			} `json:"sentinel_pki"`
+		} `json:"apps"`
+	}
+	if json.Unmarshal(cfg, &sp) == nil {
+		for id, m := range sp.Apps.SentinelPKI.Intermediates {
+			is := IssuerSpec{Mode: RevModeStandard, CA: id}
+			if m != nil {
+				revFromJSON(m).apply(&is)
+				if v, ok := m["lifetime"]; ok {
+					is.Lifetime = durString(v)
+				}
+			}
+			out.Intermediates[id] = is
+		}
+	}
 	var root struct {
 		Apps struct {
 			TLS struct {

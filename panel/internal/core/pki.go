@@ -58,8 +58,11 @@ type PKICert struct {
 
 type PKIIntermediate struct {
 	PKICert
-	Active bool `json:"active"`
-	Issued int  `json:"issued"`
+	Active     bool   `json:"active"`
+	Issued     int    `json:"issued"`
+	RevInfo    string `json:"rev_info,omitempty"` // crl | ocsp | crl+ocsp: revocation information in the intermediate itself
+	RevokeCode int    `json:"revoke_code,omitempty"`
+	Revoked    bool   `json:"revoked,omitempty"` // on the root's CRL
 }
 
 type ACMEEndpoint struct {
@@ -352,6 +355,16 @@ func (e *Engine) loadPKI(ctx context.Context, admin *caddyx.Admin, root string) 
 				inters[fingerprint(c.Raw)] = c
 			}
 		}
+		// intermediates kept by the revocation module (sentinel_pki/<ca>/issuers)
+		if ents, err := os.ReadDir(filepath.Join(root, "sentinel_pki", a.ID, "issuers")); err == nil {
+			for _, f := range ents {
+				if strings.HasSuffix(f.Name(), ".crt") {
+					if c, err := readCertFile(filepath.Join(root, "sentinel_pki", a.ID, "issuers", f.Name())); err == nil && c.IsCA {
+						inters[fingerprint(c.Raw)] = c
+					}
+				}
+			}
+		}
 		// issued to Caddy itself ("tls internal")
 		internal, seen := scanInternalIssued(root, a)
 		a.issued = append(a.issued, internal...)
@@ -365,7 +378,10 @@ func (e *Engine) loadPKI(ctx context.Context, admin *caddyx.Admin, root string) 
 			if a.Root != nil && !bytes.Equal(c.AuthorityKeyId, a.Root.raw.SubjectKeyId) && c.CheckSignatureFrom(a.Root.raw) != nil {
 				continue
 			}
-			pi := PKIIntermediate{PKICert: *toPKICert(c, true)}
+			pi := PKIIntermediate{PKICert: *toPKICert(c, true), RevInfo: revInfoOf(c)}
+			if rv, ok := revs[normSerial(pi.Serial)]; ok && a.Root != nil && strings.EqualFold(rv.Issuer, a.Root.SKI) {
+				pi.Revoked, pi.RevokeCode = true, rv.Reason
+			}
 			pi.Active = (a.LiveIntermediate != nil && a.LiveIntermediate.Fingerprint == fp) ||
 				(a.LiveIntermediate == nil && a.Intermediate != nil && a.Intermediate.Fingerprint == fp)
 			a.Intermediates = append(a.Intermediates, pi)
