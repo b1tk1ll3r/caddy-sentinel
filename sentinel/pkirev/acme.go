@@ -13,7 +13,6 @@ import (
 	weakrand "math/rand/v2"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -27,7 +26,6 @@ import (
 	"github.com/smallstep/certificates/authority"
 	"github.com/smallstep/certificates/authority/policy"
 	"github.com/smallstep/certificates/authority/provisioner"
-	"github.com/smallstep/certificates/db"
 	"github.com/smallstep/nosql"
 	"go.uber.org/zap"
 
@@ -107,10 +105,7 @@ func (ACMEServer) CaddyModule() caddy.ModuleInfo {
 
 const defaultACMEPrefix = "/acme/"
 
-var (
-	keyCleaner   = regexp.MustCompile(`[^\w.-_]`)
-	databasePool = caddy.NewUsagePool()
-)
+var keyCleaner = regexp.MustCompile(`[^\w.-_]`)
 
 func validChallenge(c acmeserver.ACMEChallenge) bool {
 	switch strings.ToLower(string(c)) {
@@ -251,10 +246,6 @@ func (h *ACMEServer) recordIssued(ctx context.Context, leaf *x509.Certificate) {
 	}
 }
 
-type databaseCloser struct{ DB db.AuthDB }
-
-func (c databaseCloser) Destruct() error { return c.DB.Shutdown() }
-
 // ensure opens the database and the authority on first use.
 func (h *ACMEServer) ensure() error {
 	h.mu.Lock()
@@ -271,34 +262,21 @@ func (h *ACMEServer) ensure() error {
 }
 
 func (h *ACMEServer) open() error {
-	val, loaded, err := databasePool.LoadOrNew(h.dbKey, func() (caddy.Destructor, error) {
-		dir := filepath.Join(caddy.AppDataDir(), "acme_server", h.dbKey)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("making folder for CA database: %v", err)
-		}
-		d, err := db.New(&db.Config{Type: "bbolt", DataSource: filepath.Join(dir, "db")})
-		if err != nil {
-			return nil, fmt.Errorf("CA-Datenbank %s: %w (läuft noch ein acme_server für diese CA?)", dir, err)
-		}
-		return databaseCloser{d}, nil
-	})
+	authDB, err := openSharedDB(h.CA, h.logger)
 	if err != nil {
-		if loaded { // our reference on somebody else's failed entry
-			_, _ = databasePool.Delete(h.dbKey)
-		}
-		return err
+		return fmt.Errorf("CA-Datenbank %s: %w", filepath.Join(caddy.AppDataDir(), "acme_server", h.dbKey), err)
 	}
-	authDB := val.(databaseCloser).DB
+	release := func() { _ = releaseSharedDB(h.CA, h.logger) }
 	raw, ok := authDB.(nosql.DB)
 	if !ok {
-		_, _ = databasePool.Delete(h.dbKey)
+		release()
 		return errors.New("unerwarteter Datenbanktyp")
 	}
 	var signer authority.Option
 	if h.SignWithRoot {
 		key, err := h.ca.RootKey()
 		if err != nil {
-			_, _ = databasePool.Delete(h.dbKey)
+			release()
 			return fmt.Errorf("loading signing key: %v", err)
 		}
 		signer = authority.WithX509Signer(h.ca.RootCertificate(), key)
@@ -328,12 +306,12 @@ func (h *ACMEServer) open() error {
 		authority.WithX509Enforcers(enforcer{h}),
 	)
 	if err != nil {
-		_, _ = databasePool.Delete(h.dbKey)
+		release()
 		return fmt.Errorf("initializing certificate authority: %v", err)
 	}
 	adb, err := acmeNoSQL.New(raw)
 	if err != nil {
-		_, _ = databasePool.Delete(h.dbKey)
+		release()
 		return fmt.Errorf("configuring ACME DB: %v", err)
 	}
 	h.acmeAuth, h.acmeDB, h.rawDB = auth, recordingDB{DB: adb, h: h}, raw
@@ -389,8 +367,7 @@ func (h *ACMEServer) Cleanup() error {
 	if h.st != nil {
 		h.st.dropACMESource(raw)
 	}
-	_, err := databasePool.Delete(h.dbKey)
-	return err
+	return releaseSharedDB(h.CA, h.logger)
 }
 
 func (h *ACMEServer) makeClient() (acme.Client, error) {

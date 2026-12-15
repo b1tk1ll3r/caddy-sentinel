@@ -2,6 +2,21 @@
 
 Format: je Version ein Abschnitt `## vX.Y.Z`; der Release-Workflow übernimmt ihn als Release-Notizen.
 
+## v1.9.2
+
+### Behoben
+
+- **`acme_server` und `acme_server_extended` für dieselbe CA in einer Konfiguration:** Der erweiterte Handler öffnete die CA-Datenbank über eine eigene Verwaltung. Lief für dieselbe CA noch ein `acme_server` (z. B. auf einer zweiten Site), scheiterte er an der Dateisperre von bbolt. Jetzt teilen sich beide die Datenbank über Caddys eigene Verwaltung. Auch die Umstellung zurück zu `acme_server` klappt per Reload.
+- **Panel nach Updates mit veraltetem JavaScript:** Statische Dateien wurden eine Stunde zwischengespeichert, ohne Prüfung auf eine neue Fassung. Nach einem Update liefen deshalb alte Seiten-Skripte, z. B. fehlte unter *Interne CA* der Abschnitt „Sperrinformationen“. Jetzt prüft der Browser jede Datei per ETag nach (bei unveränderter Datei nur eine 304-Antwort).
+
+### Neu
+
+- **Warnung „Mehrere ACME-Server in einer Site“**, wenn in einer Site `acme_server_extended` zusätzlich zu `acme_server` steht, statt ihn zu ersetzen.
+
+### Handbuch
+
+- 8.8.2: Das Beispiel enthält jetzt `ca`. Ein Hinweis erklärt, dass `acme_server_extended` den `acme_server`-Block ersetzt und nicht ergänzt.
+
 ## v1.9.1
 
 ### Behoben

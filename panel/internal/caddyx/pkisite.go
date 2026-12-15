@@ -930,9 +930,9 @@ func ACMEServerSpec(src, host string) (IssuerSpec, error) {
 
 // SetACMEServer gives the ACME server in the site serving host the wanted
 // revocation settings. It switches "acme_server" to
-// "acme_server_extended" (same options, same database) and never back:
-// Caddy's acme_server opens its database while the old handler still holds
-// it, so a reload in that direction would fail. All other options stay.
+// "acme_server_extended" (same options, same database); the way back is
+// left to the editor (both share the database, a reload works either
+// way). All other options stay.
 func SetACMEServer(src, host string, want IssuerSpec) (string, bool, error) {
 	if err := normRevSpec(&want); err != nil {
 		return src, false, err

@@ -628,6 +628,43 @@ func (e *Engine) pkiRevWarnings(cfg []byte, inst, label string) []Warning {
 			}
 		}
 	}
+	// two ACME servers in one site: the first one answers everything below
+	// /acme/ – typically acme_server_extended added next to acme_server
+	// instead of replacing it (and without "ca" it even uses CA "local")
+	bySite := map[string][]caddyx.PKIACME{}
+	var siteKeys []string
+	for _, ac := range pc.ACME {
+		k := strings.Join(ac.Hosts, ", ")
+		if _, ok := bySite[k]; !ok {
+			siteKeys = append(siteKeys, k)
+		}
+		bySite[k] = append(bySite[k], ac)
+	}
+	for _, k := range siteKeys {
+		list := bySite[k]
+		if len(list) < 2 {
+			continue
+		}
+		var parts []string
+		for _, ac := range list {
+			c := ac.Spec.CA
+			if c == "" {
+				c = "local"
+			}
+			h := "acme_server"
+			if ac.Extended {
+				h = "acme_server_extended"
+			}
+			parts = append(parts, h+" (CA "+c+")")
+		}
+		site := k
+		if site == "" {
+			site = "(alle Hosts)"
+		}
+		out = append(out, Warning{Severity: 2, Kind: "pki", Inst: inst, Title: label + "Mehrere ACME-Server in einer Site: " + site,
+			Detail: strings.Join(parts, ", ") + ". Nur der erste beantwortet die Anfragen unter /acme/. acme_server_extended ersetzt den acme_server-Block – Optionen übernehmen, alten Block löschen (Handbuch 8.8.2).",
+			Href:   "#/editor"})
+	}
 	return out
 }
 

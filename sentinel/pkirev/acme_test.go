@@ -85,7 +85,10 @@ func TestACMEServerExtended(t *testing.T) {
 	storage := t.TempDir()
 	cdp := fmt.Sprintf("http://cdp.test:%d", pkiPort)
 	ocspURL := fmt.Sprintf("http://ocsp.test:%d/ocsp/{ca}", pkiPort)
-	load := func(acmeHandler map[string]any) {
+	route := func(host string, h map[string]any) any {
+		return map[string]any{"match": []any{map[string]any{"host": []string{host}}}, "handle": []any{h}}
+	}
+	load := func(routes ...any) {
 		t.Helper()
 		cfg := map[string]any{
 			"admin":   map[string]any{"listen": fmt.Sprintf("127.0.0.1:%d", admin), "config": map[string]any{"persist": false}},
@@ -93,11 +96,11 @@ func TestACMEServerExtended(t *testing.T) {
 			"apps": map[string]any{
 				"pki": map[string]any{"certificate_authorities": map[string]any{"local": map[string]any{"install_trust": false}}},
 				"tls": map[string]any{"automation": map[string]any{"policies": []any{
-					map[string]any{"subjects": []string{"ca.test"}, "issuers": []any{map[string]any{"module": "internal"}}},
+					map[string]any{"subjects": []string{"ca.test", "ca2.test"}, "issuers": []any{map[string]any{"module": "internal"}}},
 				}}},
 				"http": map[string]any{"http_port": freePort(t), "servers": map[string]any{
 					"acme": map[string]any{"listen": []string{fmt.Sprintf("127.0.0.1:%d", acmePort)}, "automatic_https": map[string]any{"disable_redirects": true},
-						"routes": []any{map[string]any{"match": []any{map[string]any{"host": []string{"ca.test"}}}, "handle": []any{acmeHandler}}}},
+						"routes": routes},
 					"pki": map[string]any{"listen": []string{fmt.Sprintf("127.0.0.1:%d", pkiPort)}, "automatic_https": map[string]any{"disable": true},
 						"routes": []any{map[string]any{"handle": []any{map[string]any{"handler": "sentinel_pki"}}}}},
 				}},
@@ -110,32 +113,43 @@ func TestACMEServerExtended(t *testing.T) {
 	}
 	// first Caddy's own acme_server, then the switch to the extended one
 	// (same database, opened only after the old handler let go of it)
-	load(map[string]any{"handler": "acme_server", "challenges": []string{"dns-01"}, "resolvers": []string{fmt.Sprintf("127.0.0.1:%d", dnsPort)}})
+	plain := map[string]any{"handler": "acme_server", "challenges": []string{"dns-01"}, "resolvers": []string{fmt.Sprintf("127.0.0.1:%d", dnsPort)}}
+	load(route("ca.test", plain))
 	t.Cleanup(func() { _ = caddy.Stop() })
-	hc := hostClient(map[string]int{"ca.test": acmePort, "cdp.test": pkiPort, "ocsp.test": pkiPort})
+	hc := hostClient(map[string]int{"ca.test": acmePort, "ca2.test": acmePort, "cdp.test": pkiPort, "ocsp.test": pkiPort})
 	dir := fmt.Sprintf("https://ca.test:%d/acme/local/directory", acmePort)
-	waitDir := func() {
-		deadline := time.Now().Add(20 * time.Second)
-		for {
-			resp, err := hc.Get(dir)
-			if err == nil {
-				resp.Body.Close()
-				if resp.StatusCode == 200 {
-					return
-				}
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("ACME directory not reachable: %v", err)
-			}
-			time.Sleep(200 * time.Millisecond)
+	dir2 := fmt.Sprintf("https://ca2.test:%d/acme/local/directory", acmePort)
+	waitDir := func(dirs ...string) {
+		if len(dirs) == 0 {
+			dirs = []string{dir}
+		}
+		for _, d := range dirs {
+			waitURL(t, hc, d)
 		}
 	}
 	waitDir()
-	load(map[string]any{"handler": "acme_server_extended", "challenges": []string{"dns-01"}, "resolvers": []string{fmt.Sprintf("127.0.0.1:%d", dnsPort)},
+	// switch to the extended handler while another site keeps Caddy's own
+	// acme_server for the same CA: both share one database handle
+	ext := map[string]any{"handler": "acme_server_extended", "challenges": []string{"dns-01"}, "resolvers": []string{fmt.Sprintf("127.0.0.1:%d", dnsPort)},
 		"lifetime": "48h", "pki_url": cdp, "ca_issuers": true,
-		"crl_distribution_points": []string{cdp + "/crl/{ca}/{ski}.crl"}, "ocsp_servers": []string{ocspURL}})
-	waitDir()
-
+		"crl_distribution_points": []string{cdp + "/crl/{ca}/{ski}.crl"}, "ocsp_servers": []string{ocspURL}}
+	load(route("ca.test", ext), route("ca2.test", plain))
+	waitDir(dir, dir2)
+	defer func() {
+		if t.Failed() {
+			return
+		}
+		// and back to Caddy's own handler only
+		load(route("ca.test", plain))
+		waitDir()
+		c := acmez.Client{Client: &acmeapi.Client{Directory: dir, HTTPClient: hc}}
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		cctx, ccancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer ccancel()
+		if _, err := c.NewAccount(cctx, acmeapi.Account{PrivateKey: k, TermsOfServiceAgreed: true}); err != nil {
+			t.Errorf("acme_server after switching back: %v", err)
+		}
+	}()
 	client := acmez.Client{Client: &acmeapi.Client{Directory: dir, HTTPClient: hc}, ChallengeSolvers: map[string]acmez.Solver{acmeapi.ChallengeTypeDNS01: fd}}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -148,6 +162,16 @@ func TestACMEServerExtended(t *testing.T) {
 	certs, err := client.ObtainCertificateForSANs(ctx, acct, ckey, []string{"client.test"})
 	if err != nil {
 		t.Fatalf("obtain: %v", err)
+	}
+	// the plain acme_server on the other site works on the same database
+	client2 := acmez.Client{Client: &acmeapi.Client{Directory: dir2, HTTPClient: hc}, ChallengeSolvers: map[string]acmez.Solver{acmeapi.ChallengeTypeDNS01: fd}}
+	akey2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	acct2, err := client2.NewAccount(ctx, acmeapi.Account{PrivateKey: akey2, TermsOfServiceAgreed: true})
+	if err != nil {
+		t.Fatalf("account via acme_server on the shared database: %v", err)
+	}
+	if _, err := client2.ObtainCertificateForSANs(ctx, acct2, ckey, []string{"client2.test"}); err != nil {
+		t.Fatalf("obtain via acme_server on the shared database: %v", err)
 	}
 	var chain []*x509.Certificate
 	rest := certs[0].ChainPEM
@@ -240,6 +264,25 @@ func TestACMEServerExtended(t *testing.T) {
 	resp.Body.Close()
 	if len(st.Revocations) != 1 || st.Revocations[0].Source != "acme" || st.Revocations[0].Names[0] != "client.test" || st.IssuedByExt["crl+ocsp"] != 1 {
 		t.Fatalf("status %+v", st)
+	}
+}
+
+func waitURL(t *testing.T, hc *http.Client, u string) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		resp, err := hc.Get(u)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == 200 {
+				return
+			}
+			err = fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s not reachable: %v", u, err)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }
 

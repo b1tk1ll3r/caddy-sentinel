@@ -3,6 +3,8 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -946,9 +948,47 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'")
 	} else {
-		w.Header().Set("Cache-Control", "public, max-age=3600")
+		// no-cache + ETag: the browser revalidates every module (304 when
+		// unchanged), so an update never leaves old page scripts running
+		// next to a new app.js
+		w.Header().Set("Cache-Control", "no-cache")
+		if tag := s.staticETag(p, f, st); tag != "" {
+			w.Header().Set("ETag", tag)
+		}
 	}
 	http.ServeContent(w, r, p, st.ModTime(), f.(io.ReadSeeker))
+}
+
+type etagEntry struct {
+	mod  time.Time
+	size int64
+	tag  string
+}
+
+var staticETags sync.Map // path → etagEntry
+
+// staticETag hashes a static file once per (path, mtime, size); the
+// embedded files have no mtime, so Last-Modified alone cannot work.
+func (s *Server) staticETag(p string, f fs.File, st fs.FileInfo) string {
+	if v, ok := staticETags.Load(p); ok {
+		if e := v.(etagEntry); e.mod.Equal(st.ModTime()) && e.size == st.Size() {
+			return e.tag
+		}
+	}
+	rs, ok := f.(io.ReadSeeker)
+	if !ok {
+		return ""
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, rs); err != nil {
+		return ""
+	}
+	if _, err := rs.Seek(0, io.SeekStart); err != nil {
+		return ""
+	}
+	tag := `"` + hex.EncodeToString(h.Sum(nil)[:12]) + `"`
+	staticETags.Store(p, etagEntry{mod: st.ModTime(), size: st.Size(), tag: tag})
+	return tag
 }
 
 var errBadRequest = errors.New("bad request")

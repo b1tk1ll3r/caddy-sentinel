@@ -3254,6 +3254,7 @@ Caddys `acme_server` kennt keine Sperrangaben. Der Caddy-Build von Sentinel brin
 ca.firma.lan {
 	tls internal
 	acme_server_extended {
+		ca local                                  # wie bisher bei acme_server; ohne Angabe: local
 		lifetime 72h
 		allow {
 			domains *.firma.lan
@@ -3274,6 +3275,8 @@ http://ocsp.firma.lan {
 }
 ```
 
+**Wichtig beim Umstellen von Hand:** `acme_server_extended` *ersetzt* den `acme_server`-Block der Site. Übernimm alle Optionen (`ca`, `lifetime`, `challenges`, `resolvers`, `allow` …) in den neuen Block und lösche den alten. Stehen beide in derselben Site, beantwortet `acme_server_extended` alle Anfragen unter `/acme/`. Fehlt dabei `ca`, legt Caddy die zusätzliche CA `local` an, und ACME-Clients der eigentlichen CA erhalten Fehler.
+
 **Im Panel:**
 
 1. Öffne *Interne CA*, Abschnitt „Sperrinformationen“.
@@ -3281,7 +3284,9 @@ http://ocsp.firma.lan {
 3. Wähle die Sperrangaben, z. B. „CRL + OCSP“, und trag die Adressen ein.
 4. Prüfe die Änderung mit „Vorschau“ und klicke auf „Übernehmen“.
 
-Aus `acme_server` wird dabei `acme_server_extended`, alle übrigen Optionen bleiben. Ein Zurück zu `acme_server` schreibt das Panel nicht. „Keine Angabe“ lässt `acme_server_extended` ohne Sperroptionen stehen, und das verhält sich wie `acme_server`. Der Grund: Caddys `acme_server` öffnet die Datenbank beim Laden der Konfiguration, solange der alte Handler sie noch hält. Ein Reload in diese Richtung würde deshalb scheitern. `acme_server_extended` öffnet sie erst mit der ersten ACME-Anfrage, darum klappt die Umstellung im laufenden Betrieb.
+Aus `acme_server` wird dabei `acme_server_extended`, alle übrigen Optionen bleiben. „Keine Angabe“ lässt `acme_server_extended` ohne Sperroptionen stehen, und das verhält sich wie `acme_server`.
+
+`acme_server_extended` öffnet die CA-Datenbank über dieselbe Verwaltung wie Caddys `acme_server`. Beide teilen sich die Datei (bbolt sperrt sie exklusiv). Deshalb können Sites mit `acme_server` und mit `acme_server_extended` dieselbe CA gleichzeitig nutzen, und eine Umstellung klappt per Reload in beide Richtungen. Zertifikate über den einfachen `acme_server` enthalten aber keine Sperrangaben.
 
 **Was sich ändert:**
 

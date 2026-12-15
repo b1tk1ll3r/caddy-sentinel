@@ -244,3 +244,19 @@ func TestPKIRevocationWithoutModule(t *testing.T) {
 		t.Fatalf("norevavail without module: %d %s", c, body)
 	}
 }
+
+func TestPKIRevWarningsTwoACMEServers(t *testing.T) {
+	// adapted by Caddy from: acme_server_extended added next to acme_server (no "ca")
+	raw := []byte(`{"admin":{"disabled":true},"apps":{"http":{"servers":{"srv0":{"listen":[":443"],"routes":[{"match":[{"host":["infoma-acme2.example.lan"]}],"handle":[{"handler":"subroute","routes":[{"handle":[{"ca_issuers":true,"crl":true,"handler":"acme_server_extended","ocsp_servers":["http://ocsp.example.lan/ocsp/{ca}"],"pki_url":"http://cdp.example.lan"},{"ca":"windows_ca","handler":"acme_server","lifetime":3974400000000000,"policy":{"allow_wildcard_names":true}}]}]}],"terminal":true},{"match":[{"host":["acme2.example.lan"]}],"handle":[{"handler":"subroute","routes":[{"handle":[{"ca":"windows_ca","handler":"acme_server","lifetime":3974400000000000}]}]}],"terminal":true}]},"srv1":{"listen":[":80"],"routes":[{"match":[{"host":["cdp.example.lan"]}],"handle":[{"handler":"subroute","routes":[{"handle":[{"handler":"sentinel_pki"}]}]}],"terminal":true}]}}},"pki":{"certificate_authorities":{"windows_ca":{"name":"Stadt Hilden ACME"}}},"tls":{"automation":{"policies":[{"subjects":["infoma-acme2.example.lan","acme2.example.lan"],"issuers":[{"ca":"windows_ca","module":"internal"}]}]}}}}`)
+	e := &Engine{}
+	var hit []Warning
+	for _, w := range e.pkiRevWarnings(raw, LocalInstance, "") {
+		if strings.HasPrefix(w.Title, "Mehrere ACME-Server") {
+			hit = append(hit, w)
+		}
+	}
+	if len(hit) != 1 || !strings.Contains(hit[0].Title, "infoma-acme2.example.lan") ||
+		!strings.Contains(hit[0].Detail, "acme_server_extended (CA local)") || !strings.Contains(hit[0].Detail, "acme_server (CA windows_ca)") {
+		t.Fatalf("%+v", hit)
+	}
+}
