@@ -469,15 +469,64 @@ export function siteFromModel(m) {
   return L.join('\n');
 }
 
-/** CA ids defined in the global options (pki › ca) of a Caddyfile text. */
-export function caIDs(text) {
-  const ids = [];
+/** CAs defined in the global options (pki › ca): [{id, lifetime}] with the
+ *  intermediate lifetime as written ('' = Caddy's default 7d). */
+export function caInfo(text) {
+  const out = [];
   try {
     const g = parse(text).nodes.find(n => n.kind === 'global');
     for (const p of g?.children || []) {
       if (p.name !== 'pki') continue;
-      for (const c of p.children || []) if (c.name === 'ca') ids.push(c.args.length ? tv(c.args[0]) : 'local');
+      for (const c of p.children || []) {
+        if (c.name !== 'ca') continue;
+        const lt = (c.children || []).find(x => x.name === 'intermediate_lifetime');
+        out.push({ id: c.args.length ? tv(c.args[0]) : 'local', lifetime: lt ? tv(lt.args[0]) : '' });
+      }
     }
   } catch { /* unparsable: no list */ }
-  return ids;
+  return out;
+}
+
+/** CA ids defined in the global options (pki › ca). */
+export const caIDs = (text) => caInfo(text).map(c => c.id);
+
+/** Caddy duration (7d, 12h, 1h30m) in seconds; NaN if unreadable. */
+export function durSec(s) {
+  const t = String(s || '').trim();
+  if (!/^(\d+(\.\d+)?(d|h|ms|m|s|us|µs|ns))+$/.test(t)) return NaN;
+  let total = 0;
+  for (const [, n, u] of t.matchAll(/(\d+(?:\.\d+)?)(d|h|ms|m|s|us|µs|ns)/g)) total += Number(n) * { d: 86400, h: 3600, m: 60, s: 1, ms: 1e-3, us: 1e-6, 'µs': 1e-6, ns: 1e-9 }[u];
+  return total;
+}
+
+/**
+ * Checks of the PKI parts of a site model that Caddy would reject or that
+ * rarely make sense. cas: [{id, lifetime}]. Returns [{severity, message}].
+ */
+export function pkiChecks(m, cas = []) {
+  const out = [];
+  const life = (id) => {
+    const c = cas.find(x => x.id === (id || 'local'));
+    const lt = c?.lifetime || '7d';
+    return [durSec(lt), lt, !!c];
+  };
+  const check = (where, ca, lt, def) => {
+    const cert = durSec(lt || def);
+    const [inter, interTxt, known] = life(ca);
+    if (!isFinite(cert)) { if (lt) out.push({ severity: 'error', message: `${where}: Laufzeit „${lt}“ ist keine gültige Dauer (z. B. 12h, 7d, 46d)` }); return; }
+    if (isFinite(inter) && cert >= inter) {
+      out.push({ severity: 'error', message: `${where}: Zertifikatslaufzeit ${lt || def} ist nicht kürzer als die Intermediate-Laufzeit der CA „${ca || 'local'}“ (${interTxt}${known ? '' : ', Standard'}) – Caddy lehnt das ab. ${ca ? '' : 'Eigene CA wählen oder '}die Intermediate-Laufzeit unter Interne CA › CA bearbeiten erhöhen.` });
+    }
+  };
+  if (m.acme.on) {
+    check('ACME-Server', m.acme.ca, m.acme.lifetime, '12h');
+    if (m.tls.mode === 'auto') out.push({ severity: 'warning', message: 'ACME-Server mit TLS „Automatisch (Let’s Encrypt)“: Für interne Namen (z. B. .local, .lan) bekommt Caddy so kein Zertifikat – bei TLS „Interne CA“ wählen.' });
+  }
+  if (m.tls.mode === 'internal' && m.tls.lifetime) check('TLS', m.tls.ca, m.tls.lifetime, '12h');
+  for (const [where, r] of [['TLS', m.tls.mode === 'internal' ? m.tls.rev : null], ['ACME-Server', m.acme.on ? m.acme.rev : null]]) {
+    if (!r || r.mode === 'standard' || r.mode === 'norevavail') continue;
+    const oc = r.mode === 'ocsp' || r.mode === 'crl+ocsp';
+    if (!r.pki_url && !(oc && r.ocsp_url && r.mode === 'ocsp' && !r.ca_issuers)) out.push({ severity: 'error', message: `${where}: Für die Sperrangaben fehlt die Adresse des Verteilpunkts (pki_url).` });
+  }
+  return out;
 }

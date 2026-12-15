@@ -5,6 +5,7 @@
 //
 // lint(text, ctx) -> [{ from, to, severity, message, fixes?: [{ name, changes: [{from,to,insert}] }] }]
 import { parse, walk, siteAddresses, suggest } from './caddyfile.js';
+import { caInfo, durSec } from './sitemodel.js';
 import { GLOBAL, DIRECTIVES, MATCHERS, SUBS, STRICT_SUBS, DIRECTIVE_ORDER, DEPRECATED } from './caddydocs.js';
 
 const KNOWN_DIRECTIVES = new Set([...Object.keys(DIRECTIVES), 'import', 'invoke', 'basicauth', 'skip_log']);
@@ -24,6 +25,8 @@ export function lint(text, ctx = {}) {
   for (const n of nodes) if (n.kind === 'snippet') localSnippets.set(n.name.slice(1, -1), n);
   const knownSnippets = new Set([...localSnippets.keys(), ...(ctx.snippets || [])]);
   const policies = ctx.policies || null;
+  // CAs: global options of this text, else those passed in by the editor
+  const cas = (() => { const own = caInfo(text); return own.length ? own : (ctx.cas || []); })();
 
   const lineStartOf = (pos) => text.lastIndexOf('\n', pos - 1) + 1;
   const lineEndOf = (pos) => { const i = text.indexOf('\n', pos); return i < 0 ? text.length : i; };
@@ -80,6 +83,8 @@ export function lint(text, ctx = {}) {
       if (name === 'sentinel') lintSentinel(d);
       if (name === 'basic_auth' || name === 'basicauth') lintBasicAuth(d);
       if (name === 'reverse_proxy') lintProxy(d);
+      if (name === 'acme_server' || name === 'acme_server_extended') lintCALifetime(d, 'ACME-Server');
+      if (name === 'issuer' && /^internal(_extended)?$/.test(d.args[0]?.value || '')) lintCALifetime(d, 'Interne CA');
       if (d.children && STRICT_SUBS.has(name)) checkSubs(d, DIRECTIVES[name]?.sub || {});
       if (d.children && d.kind === 'routes') lintRoutes(d, site);
       // unmatched terminal handlers
@@ -155,6 +160,20 @@ export function lint(text, ctx = {}) {
       const s = suggest(v, [...knownSnippets]);
       add('error', a.from, a.to, `Snippet „${v}“ ist nicht definiert` + (s ? ` – meintest du „${s}“?` : '') + ' (definieren mit „(' + v + ') { … }“)', s ? [{ name: `„${s}“ einsetzen`, changes: rename(a, s) }] : undefined);
     }
+  }
+
+  // certificate lifetime vs. the CA's intermediate lifetime (Caddy refuses
+  // certificates that outlive their intermediate)
+  function lintCALifetime(d, what) {
+    const lt = (d.children || []).find(c => c.name === 'lifetime');
+    if (!lt?.args[0]) return;
+    const caN = (d.children || []).find(c => c.name === 'ca');
+    const ca = caN?.args[0]?.value || 'local';
+    const c = cas.find(x => x.id === ca);
+    const interTxt = c?.lifetime || '7d';
+    const cert = durSec(lt.args[0].value), inter = durSec(interTxt);
+    if (!isFinite(cert) || !isFinite(inter) || cert < inter) return;
+    add('error', lt.args[0].from, lt.args[0].to, `${what}: Zertifikatslaufzeit ${lt.args[0].value} ist nicht kürzer als die Intermediate-Laufzeit der CA „${ca}“ (${interTxt}${c?.lifetime ? '' : ', Standard'}) – Caddy lehnt das ab.` + (caN ? ' Intermediate-Laufzeit der CA erhöhen (Interne CA › CA bearbeiten).' : ' Fehlt „ca <id>“ für die eigene CA?'));
   }
 
   function lintSentinel(d) {

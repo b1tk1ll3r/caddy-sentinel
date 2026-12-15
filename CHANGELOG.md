@@ -2,6 +2,16 @@
 
 Format: je Version ein Abschnitt `## vX.Y.Z`; der Release-Workflow übernimmt ihn als Release-Notizen.
 
+## v1.10.1
+
+### Behoben
+
+- **ACME-Server ohne `ca` scheiterte erst beim Übernehmen:** „certificate lifetime (1104h0m0s) should be less than intermediate certificate lifetime (168h0m0s)“. Ohne `ca` nutzt Caddy die Standard-CA `local`, deren Intermediate nur 7 Tage gilt.
+  - Das Site-Formular wählt beim Einschalten von ACME-Server bzw. „Interne CA“ jetzt die eigene CA aus den globalen Optionen vor und zeigt bei jeder CA ihre Intermediate-Laufzeit.
+  - Formular und Editor prüfen Zertifikatslaufzeiten gegen die Intermediate-Laufzeit der gewählten CA und erklären den Fehler, bevor Caddy ihn meldet. Im Editor kommen die CAs aus der Haupt-Caddyfile, auch wenn die Site in einer anderen Datei steht.
+- **Neue ACME-Server-Site im Formular:** Sie schaltet TLS auf „Interne CA“ und die www-Weiterleitung ab. Für interne Namen gibt es kein öffentliches Zertifikat.
+- Fehlende `pki_url` bei Sperrangaben meldet das Formular als Fehler.
+
 ## v1.10.0
 
 CAs und PKI-Sites vollständig im Panel bearbeiten.

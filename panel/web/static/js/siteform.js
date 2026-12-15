@@ -5,7 +5,7 @@
 import { el, mount, modal, field, toggle, select, linesInput, toast } from './ui.js';
 import { seg } from './widgets.js';
 import { createEditor } from './editor.js';
-import { modelFromSite, siteFromModel, emptyModel } from './sitemodel.js';
+import { modelFromSite, siteFromModel, emptyModel, pkiChecks } from './sitemodel.js';
 import { lint } from './caddylint.js';
 import { diffView } from './diff.js';
 import { VALUES } from './caddydocs.js';
@@ -17,10 +17,14 @@ const MATCHER_HINT = { path: '/admin/*', method: 'POST PUT', client_ip: 'private
  * @param {object} opts
  *   text, node      – existing block (or null for a new site)
  *   policies        – [{id,name}]
- *   cas             – CA ids from the global options (pki › ca)
+ *   cas             – CAs from the global options (pki › ca): [{id, lifetime}]
  *   onApply(text, where)
  */
 export function openSiteForm({ text = '', node = null, policies = [], cas = [], onApply }) {
+  cas = cas.map(c => typeof c === 'string' ? { id: c, lifetime: '' } : c);
+  const caIds = cas.map(c => c.id);
+  // a CA of the own config is the better default than Caddy's "local"
+  const defaultCA = caIds.find(id => id !== 'local') || '';
   const isNew = !node;
   const parsed = node ? modelFromSite(text, node) : { model: emptyModel(), warnings: [] };
   const m = parsed.model;
@@ -34,7 +38,7 @@ export function openSiteForm({ text = '', node = null, policies = [], cas = [], 
   const diffBox = el('div', { hidden: true });
   let tab = 'preview';
   const preview = createEditor({ value: '', readOnly: true });
-  preview.setContext({ policies });
+  preview.setContext({ policies, cas });
   previewHost.append(preview.el);
 
   function generated() {
@@ -49,7 +53,8 @@ export function openSiteForm({ text = '', node = null, policies = [], cas = [], 
   const refresh = () => {
     const g = generated();
     preview.setValue(g);
-    const issues = lint(g, { policies }).filter(d => d.severity !== 'info' || /sentinel/.test(d.message));
+    // the form's own PKI checks replace the editor's lifetime message (same finding, better hint)
+    const issues = [...pkiChecks(m, cas), ...lint(g, { policies, cas }).filter(d => (d.severity !== 'info' || /sentinel/.test(d.message)) && !/nicht kürzer als die Intermediate-Laufzeit/.test(d.message))];
     mount(lintBox, issues.length ? issues.map(d => el('div.' + d.severity, null, el('b', null, d.severity === 'error' ? 'Fehler' : d.severity === 'warning' ? 'Warnung' : 'Hinweis'), ' ', d.message)) : el('div.ok', null, '✓ Keine Auffälligkeiten'));
     if (!isNew) mount(diffBox, diffView({ [m.addresses[0] || 'Site']: [original, g] }));
   };
@@ -59,8 +64,14 @@ export function openSiteForm({ text = '', node = null, policies = [], cas = [], 
   const tog = (obj, k, label) => toggle(!!obj[k], (v) => { obj[k] = v; refresh(); }, label);
   // CA selection: the CAs of the global options, plus the one already set
   const caSelect = (obj, redraw) => {
-    const ids = [...new Set(['local', ...cas, ...(obj.ca ? [obj.ca] : [])])];
-    return select(ids.map(id => [id === 'local' ? '' : id, id === 'local' ? 'local (Standard-CA)' : id + (cas.includes(id) ? '' : ' (nicht in den globalen Optionen)')]), obj.ca === 'local' ? '' : obj.ca, (v) => { obj.ca = v; redraw(); refresh(); });
+    const ids = [...new Set(['local', ...caIds, ...(obj.ca ? [obj.ca] : [])])];
+    const label = (id) => {
+      const c = cas.find(x => x.id === id);
+      const lt = `Intermediate ${c?.lifetime || '7d'}`;
+      if (id === 'local') return `local (Standard-CA, ${c ? lt : 'Intermediate 7d'})`;
+      return c ? `${id} (${lt})` : `${id} (nicht in den globalen Optionen)`;
+    };
+    return select(ids.map(id => [id === 'local' ? '' : id, label(id)]), obj.ca === 'local' ? '' : obj.ca, (v) => { obj.ca = v; redraw(); refresh(); });
   };
   // revocation information in issued certificates (Sentinel module)
   const REV = [['standard', 'Keine Angabe (wie Caddy)'], ['norevavail', 'Keine Sperrinformation (RFC 9608) – für kurze Laufzeiten'], ['crl', 'Sperrliste (CRL)'], ['ocsp', 'OCSP'], ['crl+ocsp', 'Sperrliste und OCSP']];
@@ -139,7 +150,7 @@ export function openSiteForm({ text = '', node = null, policies = [], cas = [], 
   function drawTLS() {
     const tl = m.tls;
     mount(tlsBox, el('div.stack', null,
-      seg([['auto', 'Automatisch (Let’s Encrypt)'], ['internal', 'Interne CA'], ['email', 'ACME mit E-Mail'], ['files', 'Eigenes Zertifikat']], tl.mode, (v) => { tl.mode = v; drawTLS(); refresh(); }),
+      seg([['auto', 'Automatisch (Let’s Encrypt)'], ['internal', 'Interne CA'], ['email', 'ACME mit E-Mail'], ['files', 'Eigenes Zertifikat']], tl.mode, (v) => { tl.mode = v; if (v === 'internal' && !tl.ca && isNew) tl.ca = defaultCA; drawTLS(); refresh(); }),
       tl.mode === 'email' ? field('E-Mail', inp(tl, 'email', { placeholder: 'admin@example.com' })) : null,
       tl.mode === 'files' ? el('div.fields', null, field('Zertifikat', inp(tl, 'cert', { class: 'mono', placeholder: '/etc/ssl/site.crt' })), field('Schlüssel', inp(tl, 'key', { class: 'mono', placeholder: '/etc/ssl/site.key' }))) : null,
       tl.mode === 'internal' ? el('div.stack', null,
@@ -152,6 +163,11 @@ export function openSiteForm({ text = '', node = null, policies = [], cas = [], 
   }
   drawTLS();
 
+  // www redirect toggle (new sites); redrawn when the ACME server switches it off
+  const wwwBox = el('div', { style: { marginTop: '6px' } });
+  const drawAddrToggle = () => isNew && mount(wwwBox, toggle(extra.www, (v) => { extra.www = v; refresh(); }, 'www-Variante auf die Domain weiterleiten'));
+  drawAddrToggle();
+
   // ------------------------------------------------------------ PKI: ACME server, distribution point
   const acmeBox = el('div');
   function drawACME() {
@@ -159,7 +175,15 @@ export function openSiteForm({ text = '', node = null, policies = [], cas = [], 
     const CH = [['http-01', 'HTTP-01 (Port 80)'], ['tls-alpn-01', 'TLS-ALPN-01 (Port 443)'], ['dns-01', 'DNS-01 (TXT-Eintrag, auch Wildcards)']];
     const host = (m.addresses.map(x => x.trim()).filter(Boolean)[0] || 'ca.example.com').replace(/^https?:\/\//, '');
     mount(acmeBox, el('div.stack', null,
-      toggle(a.on, (v) => { a.on = v; drawACME(); refresh(); }, 'Diese Site ist ein ACME-Server (acme_server) – Clients holen hier Zertifikate der internen CA'),
+      toggle(a.on, (v) => {
+        a.on = v;
+        if (v && !a.ca && !node?.children?.some(c => c.name === 'acme_server' || c.name === 'acme_server_extended')) a.ca = defaultCA;
+        // an ACME server on an internal name needs an internal certificate itself
+        if (v && m.tls.mode === 'auto') { m.tls.mode = 'internal'; if (!m.tls.ca) m.tls.ca = a.ca; drawTLS(); }
+        // the www redirect of a new site would need a public certificate
+        if (v && isNew && extra.www) { extra.www = false; drawAddrToggle?.(); }
+        drawACME(); refresh();
+      }, 'Diese Site ist ein ACME-Server (acme_server) – Clients holen hier Zertifikate der internen CA'),
       a.on ? el('div.stack', null,
         el('small.muted', null, 'Directory-URL für Clients: ', el('span.mono', null, `https://${host}/acme/${a.ca || 'local'}/directory`)),
         el('div.fields', null,
@@ -225,7 +249,7 @@ export function openSiteForm({ text = '', node = null, policies = [], cas = [], 
     section('Adressen',
       linesInput(m.addresses, (v) => { m.addresses = v; refresh(); }, { rows: 2, placeholder: 'app.example.com\nhttp://intern.lan:8080' }),
       el('small.muted', null, 'Domain, auch mit Port oder http:// (ohne TLS). Wildcards wie *.example.com brauchen eine DNS-Challenge.'),
-      isNew ? el('div', { style: { marginTop: '6px' } }, toggle(extra.www, (v) => { extra.www = v; refresh(); }, 'www-Variante auf die Domain weiterleiten')) : null),
+      wwwBox),
     section('Schutz durch Sentinel',
       el('div.row', null, tog(m.sentinel, 'on', 'sentinel aktiv'),
         select([['', 'Policy automatisch (nach Host)'], ...policies.map(p => [p.id, p.name])], m.sentinel.policy, (v) => { m.sentinel.policy = v; refresh(); }))),

@@ -2,7 +2,7 @@ import { select, field, el, mount, get, post, toast, errToast, modal, confirmDia
 import { createEditor, docFor } from '../editor.js';
 import { withInstance } from '../instancebar.js';
 import { openSiteForm } from '../siteform.js';
-import { caIDs } from '../sitemodel.js';
+import { caInfo } from '../sitemodel.js';
 import { parse } from '../caddyfile.js';
 import { GLOBAL, DIRECTIVES, MATCHERS, SNIPPETS, DOC_LINK, SUBS } from '../caddydocs.js';
 import { setActions } from '../app.js';
@@ -96,7 +96,7 @@ export async function render(root, _p, scope) {
         if ((src.slice(n.from, n.to)).match(/^\s*sentinel\b/m)) sentinelSnippets.add(name);
       }
     }
-    ed.setContext({ policies: window.__sentinelPolicies || [], snippets: [...snippets], sentinelSnippets: [...sentinelSnippets], files: files.map(f => f.path).filter(p => p !== meta.main) });
+    ed.setContext({ policies: window.__sentinelPolicies || [], snippets: [...snippets], sentinelSnippets: [...sentinelSnippets], files: files.map(f => f.path).filter(p => p !== meta.main), cas: knownCAs() });
   }
 
   async function openSnippet(name) {
@@ -127,7 +127,7 @@ export async function render(root, _p, scope) {
   }
   // CA ids from the global options of the main file (unsaved edits included)
   function knownCAs() {
-    return caIDs(current === meta.main ? ed.getValue() : (buffers[meta.main] ?? orig[meta.main] ?? ''));
+    return caInfo(current === meta.main ? ed.getValue() : (buffers[meta.main] ?? orig[meta.main] ?? ''));
   }
   function newSite() {
     openSiteForm({
