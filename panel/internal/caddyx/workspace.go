@@ -37,6 +37,21 @@ type Block struct {
 	Directives     []string `json:"directives"`
 	Sentinel       bool     `json:"sentinel"`
 	SentinelPolicy string   `json:"sentinel_policy,omitempty"`
+	// only sentinel_pki: a distribution point for CRLs/OCSP – clients must
+	// reach it freely, so it needs no sentinel directive
+	Distribution bool `json:"distribution,omitempty"`
+}
+
+func (b *Block) markDistribution() {
+	if b.Kind != "site" || len(b.Directives) == 0 {
+		return
+	}
+	for _, d := range b.Directives {
+		if d != "sentinel_pki" {
+			return
+		}
+	}
+	b.Distribution = true
 }
 
 // Outline returns the top level blocks of a Caddyfile.
@@ -110,6 +125,9 @@ func Outline(src string) ([]Block, error) {
 	if depth != 0 {
 		return blocks, fmt.Errorf("nicht geschlossener Block (fehlende '}')")
 	}
+	for i := range blocks {
+		blocks[i].markDistribution()
+	}
 	return blocks, nil
 }
 
@@ -125,7 +143,7 @@ func InsertSentinel(src string) (string, int, error) {
 	// insert from bottom to top so line numbers stay valid
 	for i := len(blocks) - 1; i >= 0; i-- {
 		b := blocks[i]
-		if b.Kind != "site" || b.Sentinel || b.OpenLine == b.End {
+		if b.Kind != "site" || b.Sentinel || b.Distribution || b.OpenLine == b.End {
 			continue
 		}
 		idx := b.OpenLine // 1-based line -> insert after index OpenLine-1

@@ -223,7 +223,7 @@ export async function render(root, _p, scope) {
       mount(outlineBox, bl.length ? bl.map(b => el('a', { onclick: () => ed.goto(b.start), title: (b.keys || []).join(' ') || 'Globale Optionen' },
         el('span.kind.' + b.kind, null, kindLabel[b.kind] || '?'),
         el('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis' } }, b.kind === 'global' ? 'Globale Optionen' : (b.keys || []).join(' ')),
-        b.kind === 'site' && !b.sentinel ? el('small', { title: 'ohne sentinel', style: { color: 'var(--warn)' } }, '!') : el('small', null, b.start),
+        b.kind === 'site' && !b.sentinel && !b.distribution ? el('small', { title: 'ohne sentinel', style: { color: 'var(--warn)' } }, '!') : el('small', { title: b.distribution ? 'Verteilpunkt für Sperrlisten/OCSP (sentinel_pki) – braucht kein sentinel' : '' }, b.start),
         b.kind === 'site' ? el('button.icon-btn', { title: 'Im Formular bearbeiten', style: { padding: '0 4px', fontSize: '12px' }, onclick: (e) => { e.stopPropagation(); const n = ed.tree().nodes.find(x => x.kind === 'site' && x.line + 1 === b.start); if (n) editSite(n); } }, '✎') : null)) : el('small', { style: { padding: '0 12px' } }, res.error || 'Keine Blöcke'));
     }).catch(() => { });
   }

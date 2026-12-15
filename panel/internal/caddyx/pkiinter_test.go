@@ -117,3 +117,24 @@ func TestPKIAuditIntermediates(t *testing.T) {
 		t.Fatalf("%+v", sp)
 	}
 }
+
+func TestDistributionSiteNeedsNoSentinel(t *testing.T) {
+	src := "a.lan {\n\trespond ok\n}\n\nhttp://cdp.lan {\n\tsentinel_pki\n}\n\nhttp://ocsp.lan {\n\tsentinel_pki {\n\t\tocsp_validity 30m\n\t}\n}\n\nmixed.lan {\n\tsentinel_pki\n\trespond ok\n}\n"
+	bl, err := Outline(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dist []string
+	for _, b := range bl {
+		if b.Distribution {
+			dist = append(dist, b.Keys[0])
+		}
+	}
+	if strings.Join(dist, ",") != "http://cdp.lan,http://ocsp.lan" {
+		t.Fatalf("%v", dist)
+	}
+	out, n, err := InsertSentinel(src)
+	if err != nil || n != 2 || strings.Contains(out, "http://cdp.lan {\n\tsentinel\n") || !strings.Contains(out, "mixed.lan {\n\tsentinel\n") {
+		t.Fatalf("%d %v\n%s", n, err, out)
+	}
+}

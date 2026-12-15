@@ -261,7 +261,7 @@ func lintHints(src string, outline []caddyx.Block) []string {
 	var hints []string
 	sites, withSentinel := 0, 0
 	for _, b := range outline {
-		if b.Kind == "site" {
+		if b.Kind == "site" && !b.Distribution {
 			sites++
 			if b.Sentinel {
 				withSentinel++

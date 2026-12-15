@@ -234,7 +234,35 @@ DIRECTIVES.acme_server.sub = {
   allow: ['allow { domains ip_ranges }', 'Nur diese Namen/Netze ausstellen'],
   deny: ['deny { domains ip_ranges }', 'Diese Namen/Netze nie ausstellen'],
   sign_with_root: ['sign_with_root', 'Direkt mit dem Root signieren (ohne Intermediate)'],
+  allow_wildcard_names: ['allow_wildcard_names', 'Wildcard-Namen (*.example.com) zulassen'],
 };
+// revocation options of the Sentinel module (sentinel/pkirev)
+const REV_SUB = {
+  pki_url: ['pki_url <url>', 'Adresse des Verteilpunkts (sentinel_pki); Basis für crl, ocsp und ca_issuers'],
+  crl: ['crl', 'Verweis auf die Sperrliste: <pki_url>/crl/{ca}/{ski}.crl'],
+  ocsp: ['ocsp', 'Verweis auf den OCSP-Responder: <pki_url>/ocsp/{ca}'],
+  ca_issuers: ['ca_issuers', 'Adresse des Ausstellerzertifikats (AIA): <pki_url>/ca/{ca}/{ski}.crt'],
+  crl_distribution_point: ['crl_distribution_point <urls...>', 'Eigene CRL-Adresse ({ca} und {ski} werden ersetzt)'],
+  ocsp_server: ['ocsp_server <urls...>', 'Eigene OCSP-Adresse, z. B. http://ocsp.firma.lan/ocsp/{ca}'],
+  issuing_certificate_url: ['issuing_certificate_url <urls...>', 'Eigene AIA-Adresse ({ca} und {ski} werden ersetzt)'],
+};
+DIRECTIVES.acme_server_extended = {
+  s: 'acme_server_extended [<matcher>] { ca lifetime resolvers challenges allow deny pki_url crl ocsp ca_issuers no_rev_avail }',
+  d: 'Caddy Sentinel: ACME-Server wie acme_server (gleiche Optionen, gleiche Datenbank), dazu Sperrangaben in den ausgestellten Zertifikaten (CRL, OCSP, AIA oder RFC 9608). Ersetzt den acme_server-Block der Site – nicht beides in eine Site schreiben.',
+  sub: { ...DIRECTIVES.acme_server.sub, ...REV_SUB, no_rev_avail: ['no_rev_avail', 'RFC 9608: ausdrücklich keine Sperrinformation (nur für kurze Laufzeiten)'] },
+};
+DIRECTIVES.sentinel_pki = {
+  s: 'sentinel_pki { crl_validity ocsp_validity }',
+  d: 'Caddy Sentinel: Verteilpunkt der internen CA – liefert Sperrlisten (/crl/<ca>/<ski>.crl), OCSP-Antworten (/ocsp/<ca>) und CA-Zertifikate (/ca/<ca>/…) aus. Üblich als eigene HTTP-Site, z. B. http://cdp.firma.lan.',
+  sub: { crl_validity: ['crl_validity <duration>', 'Gültigkeit einer Sperrliste (Standard 4h, mindestens 10m)'], ocsp_validity: ['ocsp_validity <duration>', 'Gültigkeit einer OCSP-Antwort (Standard 1h, mindestens 5m)'] },
+  snip: 'sentinel_pki',
+};
+GLOBAL.sentinel_pki = {
+  s: 'sentinel_pki { intermediate <ca> { pki_url crl ocsp ca_issuers lifetime } }',
+  d: 'Caddy Sentinel: erneuert die Intermediates der angegebenen CA selbst – mit Verweis auf Sperrliste/OCSP der Root und AIA, rechtzeitig vor Caddys eigener Erneuerung. Handbuch 8.8.3.',
+  sub: { intermediate: ['intermediate <ca> { … }', 'Intermediates dieser CA mit Sperrangaben erzeugen und erneuern'] },
+};
+SUBS['sentinel_pki.intermediate'] = { ...REV_SUB, lifetime: ['lifetime <duration>', 'Laufzeit der Intermediates (Standard: intermediate_lifetime der CA)'] };
 GLOBAL.pki.sub = {
   ca: ['ca [<id>] { … }', 'Eine CA konfigurieren (Standard: local)'],
   name: ['name <name>', 'Anzeigename der CA'],
@@ -242,14 +270,20 @@ GLOBAL.pki.sub = {
   intermediate_cn: ['intermediate_cn <name>', 'Common Name des Intermediate'],
   intermediate_lifetime: ['intermediate_lifetime <duration>', 'Laufzeit des Intermediate (Standard 7d)'],
   root: ['root { cert key format }', 'Eigenes Root-Zertifikat verwenden'],
-  intermediate: ['intermediate { cert key format }', 'Eigenes Intermediate verwenden'],
+  intermediate: ['intermediate { cert key format }', 'Eigenes Intermediate verwenden (wird dann weder von Caddy noch von Sentinel erneuert)'],
+  renewal_window_ratio: ['renewal_window_ratio <0..1>', 'Anteil der Restlaufzeit, ab dem das Intermediate erneuert wird (Standard 0.2)'],
+  maintenance_interval: ['maintenance_interval <duration>', 'Wie oft Caddy das Intermediate prüft (Standard 10m)'],
+  install_trust: ['install_trust off', 'Root nicht in den Vertrauensspeicher des Systems eintragen'],
+  storage: ['storage <module> { … }', 'Eigener Speicher für die Schlüssel dieser CA'],
 };
+DIRECTIVES.tls.sub.issuer = ['issuer <issuer_name> …', 'Aussteller: acme, zerossl, internal oder internal_extended (Caddy Sentinel: interne CA mit Sperrangaben – ca lifetime pki_url crl ocsp ca_issuers no_rev_avail)'];
 
 // Value suggestions for arguments: directive or subdirective -> [value, description]
 export const VALUES = {
   redir: [['permanent', '301 dauerhaft'], ['temporary', '302 vorübergehend'], ['html', 'Weiterleitung per HTML-Seite'], ['301', ''], ['302', ''], ['307', ''], ['308', '']],
   lb_policy: [['round_robin', 'reihum'], ['least_conn', 'wenigste Verbindungen'], ['random', 'zufällig'], ['first', 'erster verfügbarer (Failover)'], ['ip_hash', 'nach Verbindungs-IP'], ['client_ip_hash', 'nach Client-IP (Sticky)'], ['uri_hash', 'nach URI'], ['header', 'nach Header'], ['cookie', 'Sticky-Cookie'], ['weighted_round_robin', 'gewichtet'], ['query', 'nach Query-Parameter']],
   encode: [['zstd', 'Zstandard'], ['gzip', 'Gzip']],
+  issuer: [['acme', 'ACME (z. B. Let’s Encrypt)'], ['zerossl', 'ZeroSSL'], ['internal', 'interne CA'], ['internal_extended', 'interne CA mit Sperrangaben (Caddy Sentinel)']],
   tls: [['internal', 'interne CA (tls internal)'], ['{$ACME_EMAIL}', 'E-Mail für ACME']],
   auto_https: [['off', 'aus'], ['disable_redirects', 'keine HTTP→HTTPS-Weiterleitung'], ['ignore_loaded_certs', 'geladene Zertifikate ignorieren'], ['disable_certs', 'keine Zertifikate beziehen']],
   transport: [['http', 'HTTP(S) zum Upstream'], ['fastcgi', 'FastCGI (PHP-FPM)']],
@@ -309,15 +343,15 @@ export const HEADERS = [
 export const HEADER_DIRECTIVES = new Set(['header', 'header_up', 'header_down', 'request_header', 'health_headers']);
 
 // directives whose block content is fully described by `sub` (unknown names get a warning)
-export const STRICT_SUBS = new Set(['reverse_proxy', 'file_server', 'encode', 'log', 'tls', 'request_body', 'acme_server', 'transport', 'php_fastcgi', 'forward_auth', 'servers', 'sentinel', 'on_demand_tls', 'metrics']);
+export const STRICT_SUBS = new Set(['reverse_proxy', 'file_server', 'encode', 'log', 'tls', 'request_body', 'acme_server', 'acme_server_extended', 'sentinel_pki', 'transport', 'php_fastcgi', 'forward_auth', 'servers', 'sentinel', 'on_demand_tls', 'metrics']);
 // directives that only make sense inside other blocks
 export const NESTED_ONLY = new Set(['copy_response', 'copy_response_headers']);
 // terminal handlers (write the response)
-export const TERMINAL = new Set(['respond', 'reverse_proxy', 'file_server', 'redir', 'php_fastcgi', 'error', 'abort', 'acme_server', 'static_response']);
+export const TERMINAL = new Set(['respond', 'reverse_proxy', 'file_server', 'redir', 'php_fastcgi', 'error', 'abort', 'acme_server', 'acme_server_extended', 'static_response']);
 Object.assign(GLOBAL.sentinel.sub, {
   geoip_country: ['geoip_country <path.mmdb>', 'GeoIP-Länderdatenbank auf diesem Caddy-Host'],
   geoip_asn: ['geoip_asn <path.mmdb>', 'GeoIP-ASN-Datenbank auf diesem Caddy-Host'],
 });
 // Caddy's default directive order (which unmatched handler wins)
-export const DIRECTIVE_ORDER = ['tracing', 'map', 'vars', 'fs', 'root', 'log_append', 'log_skip', 'log_name', 'header', 'copy_response_headers', 'request_body', 'redir', 'method', 'rewrite', 'uri', 'try_files', 'basic_auth', 'forward_auth', 'request_header', 'encode', 'push', 'intercept', 'templates', 'invoke', 'handle', 'handle_path', 'route', 'abort', 'error', 'copy_response', 'respond', 'metrics', 'reverse_proxy', 'php_fastcgi', 'file_server', 'acme_server'];
+export const DIRECTIVE_ORDER = ['tracing', 'map', 'vars', 'fs', 'root', 'log_append', 'log_skip', 'log_name', 'header', 'copy_response_headers', 'request_body', 'redir', 'method', 'rewrite', 'uri', 'try_files', 'basic_auth', 'forward_auth', 'request_header', 'encode', 'push', 'intercept', 'templates', 'invoke', 'handle', 'handle_path', 'route', 'abort', 'error', 'copy_response', 'sentinel_pki', 'respond', 'metrics', 'reverse_proxy', 'php_fastcgi', 'file_server', 'acme_server_extended', 'acme_server'];
 export const DEPRECATED = { basicauth: 'basic_auth', skip_log: 'log_skip' };

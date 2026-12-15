@@ -115,6 +115,7 @@ export function lint(text, ctx = {}) {
       if (c.name.startsWith('@') || c.name === 'import') continue;
       if (subs[c.name]) {
         if (c.name === 'transport' && c.children) checkSubs(c, SUBS.transport);
+        if (c.children && SUBS[d.name + '.' + c.name]) checkSubs(c, SUBS[d.name + '.' + c.name]);
         if (c.name === 'tls_insecure_skip_verify') add('warning', c.from, c.to, 'Zertifikat des Upstreams wird nicht geprüft – Man-in-the-Middle möglich');
         continue;
       }

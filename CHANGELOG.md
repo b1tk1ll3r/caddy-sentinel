@@ -2,6 +2,13 @@
 
 Format: je Version ein Abschnitt `## vX.Y.Z`; der Release-Workflow übernimmt ihn als Release-Notizen.
 
+## v1.9.4
+
+### Behoben
+
+- **Caddyfile-Editor:** Die Syntaxprüfung im Editor kannte die Erweiterungen von Sentinel nicht und warnte bei „Unbekannte globale Option `sentinel_pki`“, „Unbekannte Direktive `acme_server_extended`“ bzw. `sentinel_pki`, außerdem fälschlich bei `allow_wildcard_names` in `acme_server`. Jetzt kennt der Editor alle Erweiterungen mit Beschreibung, Vervollständigung und Prüfung der Unteroptionen, Tippfehler wie `crll` werden mit Vorschlag gemeldet. Neu dokumentiert sind außerdem `internal_extended` als Issuer und die pki-Optionen `renewal_window_ratio`, `maintenance_interval`, `install_trust` und `storage`.
+- **Verteilpunkte ohne `sentinel`:** Sites, die nur `sentinel_pki` enthalten, zählen nicht mehr als „Sites ohne sentinel-Direktive“ und bekommen in der Gliederung kein „!“. „Sentinel einfügen“ lässt sie aus, denn Clients müssen Sperrlisten frei abrufen können.
+
 ## v1.9.3
 
 Intermediates mit Sperrangaben. Handbuch Kapitel 8.8.3.
