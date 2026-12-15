@@ -598,17 +598,34 @@ func (s *Server) handlePKISite(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	resp := map[string]any{"file": file}
+	label := map[string]string{caddyx.RevModeStandard: "keine Sperrangaben", caddyx.RevModeNoRevAvail: "keine Sperrinformation (RFC 9608)",
+		caddyx.RevModeCRL: "Sperrliste (CRL)", caddyx.RevModeOCSP: "OCSP", caddyx.RevModeCRLOCSP: "Sperrliste und OCSP"}[req.Mode]
+	note := "Sperrinformation " + req.Host + ": " + label
+	switch req.Kind {
+	case "acme":
+		note = "Sperrinformation ACME-Server " + req.Host + ": " + label
+	case "intermediate":
+		note = "Sperrinformation Intermediates der CA " + req.Host + ": " + label
+	}
+	s.pkiFinish(w, r, inst, snap, changes, req.Apply, note, resp)
+}
+
+// pkiFinish answers a PKI configuration change: preview with validation,
+// or apply (with conflict detection). resp gets files, old, changed and
+// validation.
+func (s *Server) pkiFinish(w http.ResponseWriter, r *http.Request, inst string, snap, changes map[string]string, apply bool, note string, resp map[string]any) {
 	old := map[string]string{}
 	for f := range changes {
 		old[f] = snap[f]
 	}
-	resp := map[string]any{"file": file, "changed": len(changes) > 0, "files": changes, "old": old}
+	resp["changed"], resp["files"], resp["old"] = len(changes) > 0, changes, old
 	if len(changes) == 0 {
 		resp["validation"] = &ValidateResult{OK: true}
 		writeJSON(w, 200, resp)
 		return
 	}
-	if !req.Apply {
+	if !apply {
 		s.e.cfgMu.Lock()
 		res, err := s.e.Validate(r.Context(), inst, changes, false)
 		s.e.cfgMu.Unlock()
@@ -629,15 +646,6 @@ func (s *Server) handlePKISite(w http.ResponseWriter, r *http.Request) {
 		} else {
 			base[f] = nil
 		}
-	}
-	label := map[string]string{caddyx.RevModeStandard: "keine Sperrangaben", caddyx.RevModeNoRevAvail: "keine Sperrinformation (RFC 9608)",
-		caddyx.RevModeCRL: "Sperrliste (CRL)", caddyx.RevModeOCSP: "OCSP", caddyx.RevModeCRLOCSP: "Sperrliste und OCSP"}[req.Mode]
-	note := "Sperrinformation " + req.Host + ": " + label
-	switch req.Kind {
-	case "acme":
-		note = "Sperrinformation ACME-Server " + req.Host + ": " + label
-	case "intermediate":
-		note = "Sperrinformation Intermediates der CA " + req.Host + ": " + label
 	}
 	w.Header().Set(auditOutcomeHeader, note)
 	res, err := s.e.Apply(r.Context(), inst, ApplyRequest{Files: changes, Base: base, Note: note}, userFrom(r).Username)

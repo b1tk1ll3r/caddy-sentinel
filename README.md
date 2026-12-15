@@ -99,6 +99,8 @@ Firewall mit eigenen Regelsätzen und Limits pro Site.
 - Signiertes, IP-gebundenes Cookie, ausgenommene Pfade für APIs/Webhooks, funktioniert auch auf reinen HTTP-Seiten
 
 **Interne CA (Caddy als Zertifizierungsstelle)**
+- **CAs anlegen, bearbeiten und entfernen** mit allen Optionen (Namen, Intermediate-Laufzeit, Erneuerungsfenster, Wartungsintervall, Root/Intermediate aus Dateien, `skip_install_trust`); im Site-Formular interne Zertifikate (CA, Laufzeit, Sperrangaben), **ACME-Server** (CA, Laufzeit, Challenges, Resolver, Wildcards, allow/deny) und Verteilpunkte
+- **Intermediates mit Sperrangaben** (`sentinel_pki`): Sentinel erneuert sie selbst – mit CRL/OCSP der Root und AIA –, frühere Intermediates lassen sich sperren
 - Root und **aktives Intermediate** jeder Caddy-CA mit Laufzeit, Fingerabdruck, Schlüsseltyp und PEM-Download; Abgleich mit der laufenden Instanz über die Admin-API (`/pki/ca/<id>`) – zeigt, wenn Caddy mit einem anderen Intermediate signiert als im Speicher liegt
 - Intermediate-Verlauf: alle bisherigen Intermediates (aus der ACME-Datenbank und den Zertifikatsketten) mit Anzahl der damit ausgestellten Zertifikate
 - **Alle ausgestellten Zertifikate**: über `acme_server` an Clients (aus der step-ca-Datenbank von Caddy, inkl. ACME-Konto, Provisioner, Widerruf mit Grund) und per `tls internal` an Caddy selbst; Suche, Filter (gültig/abgelaufen/widerrufen, Quelle, Intermediate, nur neuestes je Name), Detailansicht und PEM-Download

@@ -2,6 +2,29 @@
 
 Format: je Version ein Abschnitt `## vX.Y.Z`; der Release-Workflow übernimmt ihn als Release-Notizen.
 
+## v1.10.0
+
+CAs und PKI-Sites vollständig im Panel bearbeiten.
+
+### Neu
+
+- ***Interne CA* – CAs anlegen, bearbeiten, entfernen:** „Neue CA“ und „CA bearbeiten …“ bearbeiten `pki { ca <id> { … } }` mit allen Optionen von Caddy: Name, Root- und Intermediate-Name (CN), Intermediate-Laufzeit, Erneuerungsfenster, Wartungsintervall, Root und Intermediate aus Dateien. Dazu kommt der globale Schalter `skip_install_trust`.
+  - Mit Vorschau, Prüfung durch Caddy und Konflikterkennung.
+  - Der Dialog rechnet den Erneuerungszeitpunkt aus und warnt bei unpassenden Laufzeiten der ACME-Server.
+  - Kommentare und unbekannte Zeilen im CA-Block bleiben erhalten.
+  - „CA entfernen …“ ist gesperrt, solange Sites die CA verwenden, und nennt die Stellen. Gezählt werden nur Dateien, die Caddy tatsächlich lädt.
+  - Eine CA, die Caddy nur mit Standardwerten nutzt, lässt sich in die Caddyfile übernehmen.
+- **Site-Formular:**
+  - TLS „Interne CA“ jetzt mit Auswahl der CA, Zertifikatslaufzeit, `sign_with_root` und Sperrangaben (`internal_extended`).
+  - Neuer Abschnitt „ACME-Server“ mit allen Optionen: CA, Laufzeit, Challenges, DNS-Resolver, Wildcards, `allow`/`deny` für Domains und IP-Bereiche, `sign_with_root`, Sperrangaben (`acme_server_extended`) und der Directory-URL.
+  - Neuer Abschnitt „Verteilpunkt (CRL/OCSP)“ für `sentinel_pki` mit den Gültigkeiten von Sperrlisten und OCSP-Antworten.
+  - Bestehende Blöcke werden erkannt, eigene CRL/OCSP-Adressen bleiben unverändert.
+- **Admin-API des Panels:** `GET /api/pki/cas`, `POST /api/pki/ca` (Aktionen `create`, `update`, `delete`, `globals`).
+
+### Intern
+
+- Ablauf aus Vorschau, Prüfung, Übernehmen und Konflikterkennung für alle PKI-Dialoge zusammengefasst.
+
 ## v1.9.5
 
 ### Behoben

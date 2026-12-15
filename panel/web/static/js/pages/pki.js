@@ -1,5 +1,6 @@
-import { el, mount, get, post, qs, panel, empty, modal, select, toggle, copy, debounce, fmtInt, fmtDateTime, fmtAgo, toast, errToast, can, confirmDialog, instState } from '../ui.js';
+import { el, mount, get, post, qs, panel, empty, modal, select, toggle, field, copy, debounce, fmtInt, fmtDateTime, fmtAgo, toast, errToast, can, confirmDialog, instState } from '../ui.js';
 import { diffView } from '../diff.js';
+import { seg } from '../widgets.js';
 import { withInstance } from '../instancebar.js';
 import { setActions } from '../app.js';
 
@@ -53,6 +54,15 @@ async function downloadAPI(path, name) {
 }
 
 // Go durations ("4h0m0s") for people
+// Caddy durations (7d, 12h, 1h30m) in seconds; NaN if unreadable
+function durSec(s) {
+  if (!s) return NaN;
+  let total = 0, rest = String(s).trim();
+  if (!/^(\d+(\.\d+)?(d|h|m|s|ms))+$/.test(rest)) return NaN;
+  for (const [, n, u] of rest.matchAll(/(\d+(?:\.\d+)?)(d|h|ms|m|s)/g)) total += Number(n) * { d: 86400, h: 3600, m: 60, s: 1, ms: 0.001 }[u];
+  return total;
+}
+const fmtSpan = (sec) => sec >= 86400 * 2 ? `${Math.round(sec / 86400 * 10) / 10} Tagen` : sec >= 7200 ? `${Math.round(sec / 3600 * 10) / 10} Stunden` : `${Math.round(sec / 60)} Minuten`;
 const goDur = (s) => (s || '').replace(/^(\d+h)0m0s$/, '$1').replace(/^(\d+h)?(\d+m)0s$/, (m, h, mm) => (h || '') + mm);
 
 // addresses that go into the certificates
@@ -127,7 +137,7 @@ export async function render(root, _p, scope, q) {
   const f = { q: '', status: '', source: '', intermediate: '', latest: false, offset: 0 };
   const LIMIT = 50;
 
-  setActions(el('button.btn', { onclick: () => load() }, 'Aktualisieren'));
+  setActions(can('config') ? el('button.btn', { onclick: () => caDialog(null) }, 'Neue CA') : null, el('button.btn', { onclick: () => load() }, 'Aktualisieren'));
 
   async function load() {
     data = await get('/pki', scope.signal);
@@ -139,7 +149,8 @@ export async function render(root, _p, scope, q) {
     if (!cas.length) {
       mount(root,
         data.error ? el('div.callout.warn', null, data.error, '. Den Pfad stellst du unter ', el('a', { href: '#/settings?tab=agent' }, 'Einstellungen › Agent & Caddy'), ' ein.') : null,
-        empty('Keine interne CA gefunden', `Caddy legt seine CA unter ${data.storage}/pki/authorities an, sobald eine Site „tls internal“ oder „acme_server“ nutzt.`));
+        empty('Keine interne CA gefunden', `Caddy legt seine CA unter ${data.storage}/pki/authorities an, sobald eine Site „tls internal“ oder „acme_server“ nutzt – oder du sie hier anlegst.`),
+        can('config') ? el('div.row', null, el('button.btn.primary', { onclick: () => caDialog(null) }, 'Neue CA anlegen')) : null);
       return;
     }
     if (!cas.find(a => a.id === caId)) caId = cas[0].id;
@@ -155,7 +166,10 @@ export async function render(root, _p, scope, q) {
 
     mount(root,
       el('p.muted', null, 'Caddys eingebaute Zertifizierungsstelle: Root und aktives Intermediate, die ACME-Endpunkte sowie alle ausgestellten Zertifikate – über ', el('code', null, 'acme_server'), ' an Clients und per ', el('code', null, 'tls internal'), ' an Caddy selbst.'),
-      cas.length > 1 ? el('div.row', null, el('span.muted', null, 'CA:'), select(cas.map(x => [x.id, `${x.name} (${x.id})`]), caId, (v) => { caId = v; f.intermediate = ''; f.offset = 0; history.replaceState(null, '', '#/pki?ca=' + v); draw(); })) : null,
+      el('div.row', null,
+        cas.length > 1 ? el('span.muted', null, 'CA:') : el('span.muted', null, 'CA ', el('b.mono', null, a.id)),
+        cas.length > 1 ? select(cas.map(x => [x.id, `${x.name} (${x.id})`]), caId, (v) => { caId = v; f.intermediate = ''; f.offset = 0; history.replaceState(null, '', '#/pki?ca=' + v); draw(); }) : null,
+        can('config') ? el('button.btn.sm', { onclick: () => caDialog(a) }, 'CA bearbeiten …') : null),
       a.errors?.length ? el('div.callout.warn', null, a.errors.join(' · ')) : null,
       a.db_error ? el('div.callout.warn', null, 'ACME-Datenbank: ', a.db_error) : null,
       a.live === 'mismatch' ? el('div.callout.warn', null, 'Caddy signiert gerade mit einem anderen Intermediate (', shortFp(a.live_intermediate.fingerprint), ') als im Speicher liegt (', shortFp(a.intermediate.fingerprint), '). Das passiert nach einer Erneuerung durch eine andere Instanz oder bis zum nächsten Reload.') : null,
@@ -432,6 +446,120 @@ export async function render(root, _p, scope, q) {
       toast('Neues Intermediate aktiv', 'ok');
       await load();
     } catch (e) { errToast(e); }
+  }
+
+  // create / edit / delete a CA in the global options (pki › ca)
+  async function caDialog(a) {
+    let cv;
+    try { cv = await get('/pki/cas'); } catch (e) { errToast(e); return; }
+    if (!cv.editable) { toast(cv.reason || 'Die Caddyfile lässt sich nicht bearbeiten', 'bad', 8000); return; }
+    const existing = a ? cv.cas.find(c => c.id === a.id) : null;
+    const create = !existing;
+    const sp = existing ? JSON.parse(JSON.stringify(existing)) : { id: a ? a.id : '', name: a && a.name !== 'Caddy Local Authority' ? a.name : '' };
+    const f = {
+      spec: sp, root_files: !!sp.root, inter_files: !!sp.intermediate, skip: cv.skip_install_trust,
+    };
+    sp.root = sp.root || { cert: '', key: '', format: '' };
+    sp.intermediate = sp.intermediate || { cert: '', key: '', format: '' };
+    const refs = (existing && cv.refs[existing.id]) || [];
+    const acmeLifes = (a?.acme || []).map(e => [e.hosts?.join(', ') || e.directory, e.lifetime]);
+    let preview = null, busy = false;
+    const body = el('div.stack');
+    const inp = (obj, k, attrs = {}) => el('input', { value: obj[k] || '', ...attrs, oninput: (e) => { obj[k] = e.target.value; preview = null; }, onchange: () => draw() });
+    const spec = () => {
+      const o = { ...sp, root: f.root_files ? sp.root : null, intermediate: f.inter_files ? sp.intermediate : null };
+      delete o.file; delete o.line;
+      return o;
+    };
+    const lifeNote = () => {
+      const life = durSec(sp.intermediate_lifetime || '7d');
+      const ratio = Number(sp.renewal_window_ratio || '0.2');
+      if (!isFinite(life) || !(ratio > 0 && ratio <= 1)) return null;
+      const notes = [el('div', null, `Caddy erneuert das Intermediate nach ${fmtSpan(life * (1 - ratio))} (wenn noch ${fmtSpan(life * ratio)} übrig sind)`, a?.revocation?.intermediate?.managed ? ' – Sentinel kurz davor, mit Sperrangaben.' : '.')];
+      for (const [h, l] of acmeLifes) {
+        const ls = durSec(l);
+        if (isFinite(ls) && ls >= life) notes.push(el('div.callout.bad', null, `ACME-Server ${h}: Zertifikatslaufzeit ${l} ist nicht kürzer als die Intermediate-Laufzeit – Caddy lehnt das ab.`));
+        else if (isFinite(ls) && ls > life * ratio) notes.push(el('div.callout.warn', null, `ACME-Server ${h}: Zertifikate (${l}) können länger gelten als das Intermediate kurz vor seiner Erneuerung – Clients mit Kettenprüfung sehen dann ein abgelaufenes Intermediate. Erneuerungsfenster ≥ ${Math.min(1, Math.ceil(ls / life * 100) / 100)} wählen.`));
+      }
+      return el('small.muted', null, ...notes);
+    };
+    const kp = (which, label, on, setOn, warn) => el('div.stack', null,
+      el('h4', { style: { margin: '6px 0 0' } }, label),
+      seg([['gen', 'Caddy erzeugt und verwaltet'], ['files', 'Aus Dateien']], on ? 'files' : 'gen', (v) => { setOn(v === 'files'); preview = null; draw(); }),
+      on ? el('div.fields', null,
+        field('Zertifikat (PEM)', inp(sp[which], 'cert', { class: 'mono', placeholder: `/etc/caddy/pki/${which}.crt` })),
+        field('Schlüssel (PEM)', inp(sp[which], 'key', { class: 'mono', placeholder: `/etc/caddy/pki/${which}.key` })),
+        field('Format', select([['', 'pem_file (Standard)'], ['pem_file', 'pem_file']], sp[which].format || '', (v) => { sp[which].format = v; preview = null; })),
+        warn ? el('div.callout.warn', { style: { gridColumn: '1 / -1' } }, warn) : null) : null);
+    const draw = () => mount(body,
+      create && a ? el('div.callout', null, 'Diese CA nutzt Caddy bisher mit Standardwerten (sie steht nicht in den globalen Optionen). Mit „Übernehmen“ wird sie mit den Angaben unten in ', el('b.mono', null, cv.main_file), ' eingetragen.') : null,
+      el('div.fields', null,
+        create && !a ? field('CA-ID', inp(sp, 'id', { class: 'mono', placeholder: 'firma_ca', autofocus: true }), 'Nicht nachträglich änderbar – unter dieser ID legt Caddy Root und Schlüssel ab (pki/authorities/<id>).')
+          : field('CA-ID', el('input.mono', { value: sp.id, disabled: true })),
+        field('Name', inp(sp, 'name', { placeholder: 'Caddy Local Authority' }), 'Erscheint in den Zertifikatsnamen ({pki.ca.name})'),
+        field('Name der Root (CN)', inp(sp, 'root_cn', { placeholder: '{pki.ca.name} - {time.now.year} ECC Root' }), 'gilt für neu erzeugte Roots'),
+        field('Name der Intermediates (CN)', inp(sp, 'intermediate_cn', { placeholder: '{pki.ca.name} - ECC Intermediate' }), 'gilt ab der nächsten Erneuerung')),
+      el('h4', { style: { margin: '6px 0 0' } }, 'Laufzeiten'),
+      el('div.fields', null,
+        field('Intermediate-Laufzeit', inp(sp, 'intermediate_lifetime', { placeholder: '7d', class: 'mono' }), 'z. B. 7d, 90d, 365d'),
+        field('Erneuerungsfenster', inp(sp, 'renewal_window_ratio', { placeholder: '0.2', class: 'mono', inputmode: 'decimal' }), 'Anteil der Laufzeit vor Ablauf (0–1)'),
+        field('Wartungsintervall', inp(sp, 'maintenance_interval', { placeholder: '10m', class: 'mono' }), 'wie oft Caddy das Intermediate prüft')),
+      lifeNote(),
+      el('small.muted', null, 'Die Root gilt 10 Jahre (fest in Caddy). Die Laufzeit der ausgestellten Zertifikate stellst du an den Sites ein: bei „Interne CA“ im TLS-Abschnitt und im ACME-Server.'),
+      kp('root', 'Root', f.root_files, (x) => { f.root_files = x; if (!x) f.inter_files = false; },
+        existing && !existing.root && f.root_files ? 'Eine andere Root bedeutet: Alle Clients müssen der neuen Root vertrauen, bisher ausgestellte Zertifikate lassen sich mit ihr nicht prüfen.' : existing && existing.root && !f.root_files ? null : null),
+      !f.root_files && existing?.root ? el('div.callout.warn', null, 'Ohne Dateien erzeugt Caddy eine eigene, neue Root – alle Clients müssten ihr neu vertrauen.') : null,
+      f.root_files ? kp('intermediate', 'Intermediate', f.inter_files, (x) => { f.inter_files = x; },
+        'Ein Intermediate aus Dateien erneuert weder Caddy noch Sentinel – du musst es vor Ablauf selbst ersetzen. Sperrangaben für Intermediates (sentinel_pki) sind damit nicht möglich.') : null,
+      sp.extra?.length ? el('div.stack', null, el('h4', { style: { margin: '6px 0 0' } }, 'Weitere Zeilen im Block (bleiben erhalten)'), el('pre.mono', { style: { margin: 0 } }, sp.extra.join('\n'))) : null,
+      el('h4', { style: { margin: '6px 0 0' } }, 'Für alle CAs'),
+      toggle(f.skip, (x) => { f.skip = x; preview = null; draw(); }, 'Root nicht in den Vertrauensspeicher dieses Servers eintragen (skip_install_trust)'),
+      refs.length ? el('small.muted', null, 'Verwendet von: ', refs.join(' · ')) : null,
+      preview ? el('div.stack', null,
+        preview.changed ? diffView(Object.fromEntries(Object.keys(preview.files).map(k => [k, [preview.old[k] ?? null, preview.files[k]]]))) : el('p.muted', null, 'Bereits so eingestellt – nichts zu ändern.'),
+        preview.validation?.ok === false
+          ? el('div.callout.bad', null, 'Caddy lehnt die Änderung ab: ', preview.validation.error || (preview.validation.diagnostics || []).map(x => x.message).join('; '))
+          : preview.changed ? el('div.callout.ok', null, 'Caddy hat die geänderte Konfiguration geprüft – sie ist gültig.') : null) : null);
+    draw();
+    const req = (apply, action) => ({ action: action || (create ? 'create' : 'update'), spec: spec(), skip_install_trust: f.skip, apply });
+    modal(create ? (a ? `CA ${a.id} in die Caddyfile übernehmen` : 'Neue CA') : `CA bearbeiten: ${sp.id}`, body, {
+      wide: true,
+      actions: [
+        ...(!create ? [{
+          label: 'CA entfernen …', kind: 'danger', onClick: async () => {
+            if (refs.length) { toast('Die CA wird noch verwendet: ' + refs.join(' · '), 'bad', 9000); return false; }
+            if (!await confirmDialog(`CA ${sp.id} entfernen?`, 'Der Eintrag verschwindet aus der Caddyfile. Root, Intermediate und Schlüssel bleiben im Speicher von Caddy – legst du die CA mit derselben ID neu an, nutzt Caddy sie wieder.', 'Entfernen')) return false;
+            const r = await post('/pki/ca', { action: 'delete', spec: { id: sp.id }, apply: true });
+            if (r.validation && r.validation.applied === false) { preview = r; draw(); errToast(new Error('Caddy hat die Konfiguration abgelehnt – nichts geändert')); return false; }
+            toast(`CA ${sp.id} entfernt`, 'ok');
+            caId = '';
+            setTimeout(() => load().catch(() => { }), 1500);
+            return true;
+          },
+        }] : []),
+        { label: 'Abbrechen' },
+        {
+          label: 'Vorschau', onClick: async () => {
+            if (busy) return false;
+            busy = true;
+            try { preview = await post('/pki/ca', req(false)); draw(); } finally { busy = false; }
+            return false;
+          },
+        },
+        {
+          label: create ? 'Anlegen' : 'Übernehmen', kind: 'primary', onClick: async () => {
+            const r = await post('/pki/ca', req(true));
+            if (r.validation && r.validation.applied === false) {
+              preview = r; draw();
+              errToast(new Error('Caddy hat die Konfiguration abgelehnt – nichts geändert'));
+              return false;
+            }
+            toast(r.changed ? (create ? `CA ${sp.id} angelegt – Caddy erzeugt Root und Intermediate` : `CA ${sp.id} geändert`) : 'Nichts zu ändern', 'ok');
+            if (create) caId = sp.id;
+            setTimeout(() => load().catch(() => { }), 2000);
+          },
+        }],
+    });
   }
 
   function interRevokeDialog(a, i) {

@@ -3027,7 +3027,9 @@ Für einzelne Site-Blöcke gibt es einen Formular-Modus, der ohne Caddyfile-Kenn
 | „Ziel“ | Reverse Proxy, Statisch, Single-Page-App, Weiterleitung, Antwort oder Keins. Beim Reverse Proxy: „Upstreams“ (eins pro Zeile, mehrere = Lastverteilung), „Verteilung“, „Health-Check-Pfad“, „Intervall“, „HTTPS zum Backend“, „Zertifikat – nicht prüfen ⚠“, „Host-Header – Host des Backends senden“. Statisch: Verzeichnis, Verzeichnislisten. PHP-FPM-Adresse. Weiterleitung mit 301, 302 oder 308. |
 | „Pfad-Routen“ | eigene Ziele für Pfade (Backend, Dateien, Antwort, Weiterleitung), optional „Präfix entfernen“ |
 | „Matcher & Regeln“ | benannte Matcher (Pfad, Methode, Client-IP, Verbindungs-IP, Host, Header, Query, Protokoll, Pfad (Regex), Ausdruck (CEL)) und Regeln wie „Verbindung abbrechen“ |
-| „TLS“ | Automatisch (Let’s Encrypt), Interne CA, ACME mit E-Mail, Eigenes Zertifikat („Zertifikat“, „Schlüssel“) |
+| „TLS“ | Automatisch (Let’s Encrypt), Interne CA, ACME mit E-Mail, Eigenes Zertifikat („Zertifikat“, „Schlüssel“). Bei „Interne CA“: „CA“ (aus den globalen Optionen), „Zertifikatslaufzeit“, „Signieren – direkt mit der Root“ und „Sperrangaben in den Zertifikaten“ (mit Angabe nutzt die Site `issuer internal_extended`) |
+| „ACME-Server“ | Die Site als ACME-Server der internen CA (`acme_server`): „CA“, „Zertifikatslaufzeit“, „Challenges“ (HTTP-01, TLS-ALPN-01, DNS-01), „DNS-Resolver für die Prüfung“, „Wildcards“, „Signieren – direkt mit der Root“, „Nur diese Domains/IP-Bereiche“ (`allow`), „Diese Domains/IP-Bereiche nie“ (`deny`) und „Sperrangaben“ (mit Angabe wird daraus `acme_server_extended`). Die Directory-URL steht darüber. |
+| „Verteilpunkt (CRL/OCSP)“ | `sentinel_pki` mit „Gültigkeit der Sperrlisten“ (Standard 4h) und „Gültigkeit der OCSP-Antworten“ (Standard 1h) |
 | „Optionen“ | Kompression, Sicherheits-Header (HSTS, nosniff, Frame-Options, Referrer-Policy, ohne Server), eigene Header, X-Robots-Tag, Zugriffs-Log (optional JSON) |
 | „Weitere Direktiven“ | Direktiven, die das Formular nicht abbildet |
 | „Einfügen“ (nur neue Site) | „Neue Datei sites/<domain>.caddy“, „Ans Ende der Haupt-Caddyfile“ oder am Cursor |
@@ -3135,6 +3137,25 @@ Je CA zeigt die Seite:
 - **Ausgestellte Zertifikate** (per ACME an Clients und per `tls internal` an Caddy) mit Suche „Name, Seriennummer, Konto …“, Filtern nach Status („gültig“, „abgelaufen“, „gesperrt“), Quelle und Intermediate, Spalte „Sperrinfo“ (was das Zertifikat über seine Sperrung sagt), Detailansicht und PEM-Download.
 
 Status von Root und Intermediate: „gültig“, „Erneuerung fällig“, „überfällig“, „abgelaufen“. Mit eingeschalteter Zertifikatswarnung meldet das Panel ablaufende oder abgelaufene CA-Zertifikate und ein abweichendes Intermediate (jeweils höchstens alle sechs Stunden).
+
+**CAs anlegen und bearbeiten:** „Neue CA“ (oben rechts) und „CA bearbeiten …“ (neben der CA-Auswahl) bearbeiten den Block `pki { ca <id> { … } }` in den globalen Optionen der Haupt-Caddyfile. Vor dem Übernehmen zeigt „Vorschau“ die Änderung und lässt Caddy sie prüfen, wie bei allen PKI-Dialogen.
+
+| Feld | Caddyfile | Hinweis |
+|---|---|---|
+| „CA-ID“ | `ca <id>` | nur beim Anlegen. Unter dieser ID legt Caddy Root und Schlüssel ab (`pki/authorities/<id>`). |
+| „Name“ | `name` | Platzhalter `{pki.ca.name}` in den Zertifikatsnamen |
+| „Name der Root (CN)“ | `root_cn` | gilt für neu erzeugte Roots |
+| „Name der Intermediates (CN)“ | `intermediate_cn` | gilt ab der nächsten Erneuerung |
+| „Intermediate-Laufzeit“ | `intermediate_lifetime` | Standard 7d |
+| „Erneuerungsfenster“ | `renewal_window_ratio` | Anteil der Laufzeit vor Ablauf, Standard 0.2. Der Dialog rechnet aus, wann erneuert wird, und warnt, wenn ACME-Zertifikate dieser CA länger gelten als das Intermediate zu diesem Zeitpunkt noch. |
+| „Wartungsintervall“ | `maintenance_interval` | Standard 10m |
+| „Root“ | `root { cert key format }` | „Caddy erzeugt und verwaltet“ oder „Aus Dateien“ |
+| „Intermediate“ | `intermediate { cert key format }` | nur mit Root aus Dateien. So ein Intermediate erneuert weder Caddy noch Sentinel. |
+| „Für alle CAs“ | `skip_install_trust` | Root nicht in den Vertrauensspeicher des Servers eintragen |
+
+Die Root gilt 10 Jahre, das ist in Caddy fest eingestellt. Die Laufzeit der ausgestellten Zertifikate stellst du an den Sites ein (Formular, Abschnitte „TLS“ und „ACME-Server“). Eine CA, die Caddy bisher nur mit Standardwerten nutzt (z. B. `local`), übernimmt „CA bearbeiten …“ in die globalen Optionen.
+
+„CA entfernen …“ geht nur, wenn keine Site und kein `sentinel_pki › intermediate` die CA mehr verwendet. Der Dialog nennt sonst die Stellen. Gezählt werden nur Dateien, die Caddy tatsächlich lädt (Haupt-Caddyfile und ihre `import`s). Root und Schlüssel bleiben im Speicher: Legst du die CA mit derselben ID wieder an, nutzt Caddy sie weiter.
 
 #### 8.8.1 Sperrinformationen: RFC 9608, CRL und OCSP
 

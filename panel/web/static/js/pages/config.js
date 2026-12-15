@@ -2,6 +2,7 @@ import { select, field, el, mount, get, post, toast, errToast, modal, confirmDia
 import { createEditor, docFor } from '../editor.js';
 import { withInstance } from '../instancebar.js';
 import { openSiteForm } from '../siteform.js';
+import { caIDs } from '../sitemodel.js';
 import { parse } from '../caddyfile.js';
 import { GLOBAL, DIRECTIVES, MATCHERS, SNIPPETS, DOC_LINK, SUBS } from '../caddydocs.js';
 import { setActions } from '../app.js';
@@ -120,13 +121,17 @@ export async function render(root, _p, scope) {
   function editSite(n) {
     if (!n.children) return toast('Dieser Site-Block hat keinen Inhalt in { }', 'info');
     openSiteForm({
-      text: ed.getValue(), node: n, policies: window.__sentinelPolicies || [],
+      text: ed.getValue(), node: n, policies: window.__sentinelPolicies || [], cas: knownCAs(),
       onApply: (g) => { ed.replaceRange(n.from, n.to, matchIndent(g), false); ed.gotoPos(n.from); toast('Site aktualisiert – mit Strg+Z rückgängig', 'ok', 4000); },
     });
   }
+  // CA ids from the global options of the main file (unsaved edits included)
+  function knownCAs() {
+    return caIDs(current === meta.main ? ed.getValue() : (buffers[meta.main] ?? orig[meta.main] ?? ''));
+  }
   function newSite() {
     openSiteForm({
-      policies: window.__sentinelPolicies || [],
+      policies: window.__sentinelPolicies || [], cas: knownCAs(),
       onApply: async (text, where, m) => {
         text = matchIndent(text) + '\n';
         if (where === 'cursor') { ed.insertAtCursor(text.replace(/\$/g, '\\$')); return; }

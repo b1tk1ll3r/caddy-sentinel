@@ -15,7 +15,9 @@ export function emptyModel() {
   return {
     addresses: [],
     sentinel: { on: true, policy: '' },
-    tls: { mode: 'auto', email: '', cert: '', key: '' },
+    tls: { mode: 'auto', email: '', cert: '', key: '', ca: '', lifetime: '', sign_with_root: false, rev: emptyRev() },
+    acme: { on: false, ca: '', lifetime: '', challenges: [], resolvers: [], wildcard: false, allow: { domains: [], ip_ranges: [] }, deny: { domains: [], ip_ranges: [] }, sign_with_root: false, rev: emptyRev(), extra: [] },
+    pki: { on: false, crl_validity: '', ocsp_validity: '' },
     encode: true,
     headers: { security: false, custom: [] },
     log: { on: false, file: '', json: true, roll: [] },
@@ -57,12 +59,25 @@ export function modelFromSite(text, node) {
         m.sentinel = { on: true, policy: a0 };
         continue;
       case 'tls':
-        if (block) { keep(n); break; }
+        if (block) {
+          if (!args.length && internalFromTLS(n, m.tls)) continue;
+          keep(n); break;
+        }
         if (a0 === 'internal') m.tls.mode = 'internal';
         else if (args.length === 2) { m.tls.mode = 'files'; m.tls.cert = a0; m.tls.key = tv(args[1]); }
         else if (a0.includes('@')) { m.tls.mode = 'email'; m.tls.email = a0; }
         else keep(n);
         continue;
+      case 'acme_server':
+      case 'acme_server_extended':
+        if (args.length || m.acme.on || !acmeFromNode(n, m.acme, text)) { keep(n); break; }
+        continue;
+      case 'sentinel_pki': {
+        if (args.length || m.pki.on || (block || []).some(c => c.children || c.args.length !== 1 || !['crl_validity', 'ocsp_validity'].includes(c.name))) { keep(n); break; }
+        m.pki.on = true;
+        for (const c of block || []) m.pki[c.name] = tv(c.args[0]);
+        continue;
+      }
       case 'encode':
         if (block || isMatcherArg(args[0])) { keep(n); break; }
         m.encode = true;
@@ -197,6 +212,94 @@ function routeFromHandle(n) {
   return r;
 }
 
+// ---------------------------------------------------------------- PKI
+
+export function emptyRev() { return { mode: 'standard', pki_url: '', ocsp_url: '', ca_issuers: false, custom: [] }; }
+
+const REV_KEYS = ['pki_url', 'crl', 'ocsp', 'ca_issuers', 'no_rev_avail', 'ocsp_server', 'crl_distribution_point', 'issuing_certificate_url'];
+
+// revocation options (sentinel/pkirev) from child nodes; false: not understood
+function revOption(c, rev, flags, text) {
+  if (!REV_KEYS.includes(c.name) || c.children) return false;
+  const a = c.args.map(tv);
+  switch (c.name) {
+    case 'pki_url': if (a.length !== 1) return false; rev.pki_url = a[0]; break;
+    case 'crl': case 'ocsp': case 'ca_issuers': case 'no_rev_avail':
+      if (a.length) return false;
+      flags[c.name] = true;
+      break;
+    case 'ocsp_server': {
+      const mm = a.length === 1 && a[0].match(/^(.*)\/ocsp\/\{ca\}$/);
+      if (mm) { flags.ocsp = true; rev.ocsp_url = mm[1]; break; }
+      rev.custom.push(rawSlice(text, c));
+      break;
+    }
+    default: rev.custom.push(rawSlice(text, c));
+  }
+  return true;
+}
+
+function revMode(rev, f) {
+  rev.ca_issuers = !!f.ca_issuers;
+  rev.mode = f.no_rev_avail ? 'norevavail' : f.crl && f.ocsp ? 'crl+ocsp' : f.crl ? 'crl' : f.ocsp ? 'ocsp' : 'standard';
+  if (rev.ocsp_url && rev.ocsp_url === rev.pki_url) rev.ocsp_url = '';
+}
+
+export function revLines(r) {
+  const out = [];
+  if (r.mode === 'standard') return [...(r.custom || [])];
+  const own = r.ocsp_url && r.ocsp_url !== r.pki_url;
+  let crl = r.mode === 'crl' || r.mode === 'crl+ocsp', oc = r.mode === 'ocsp' || r.mode === 'crl+ocsp';
+  if (r.mode === 'norevavail') { out.push('no_rev_avail'); crl = oc = false; }
+  if (r.pki_url && (crl || r.ca_issuers || (oc && !own))) out.push('pki_url ' + r.pki_url);
+  if (crl) out.push('crl');
+  if (oc) out.push(own ? `ocsp_server ${r.ocsp_url}/ocsp/{ca}` : 'ocsp');
+  if (r.ca_issuers && r.pki_url) out.push('ca_issuers');
+  return [...out, ...(r.custom || [])];
+}
+
+// tls { issuer internal[_extended] { … } } – nothing else in the block
+function internalFromTLS(n, t) {
+  const kids = n.children || [];
+  if (kids.length !== 1 || kids[0].name !== 'issuer') return false;
+  const is = kids[0];
+  const kind = tv(is.args[0]);
+  if (is.args.length !== 1 || !['internal', 'internal_extended'].includes(kind)) return false;
+  const rev = emptyRev(), flags = {};
+  const x = { ca: '', lifetime: '', sign_with_root: false };
+  for (const c of is.children || []) {
+    if (c.name === 'ca' && c.args.length === 1 && !c.children) x.ca = tv(c.args[0]);
+    else if (c.name === 'lifetime' && c.args.length === 1 && !c.children) x.lifetime = tv(c.args[0]);
+    else if (c.name === 'sign_with_root' && !c.args.length && !c.children) x.sign_with_root = true;
+    else if (kind !== 'internal_extended' || !revOption(c, rev, flags, '')) return false;
+  }
+  if (rev.custom.length) return false; // own addresses: editor only
+  revMode(rev, flags);
+  Object.assign(t, { mode: 'internal', ...x, rev });
+  return true;
+}
+
+function acmeFromNode(n, a, text) {
+  const ext = n.name === 'acme_server_extended';
+  const rev = emptyRev(), flags = {};
+  const x = { on: true, ca: '', lifetime: '', challenges: [], resolvers: [], wildcard: false, allow: { domains: [], ip_ranges: [] }, deny: { domains: [], ip_ranges: [] }, sign_with_root: false, extra: [] };
+  for (const c of n.children || []) {
+    const args = c.args.map(tv);
+    if (['ca', 'lifetime'].includes(c.name) && args.length === 1 && !c.children) x[c.name] = args[0];
+    else if (c.name === 'challenges' && !c.children) x.challenges = args;
+    else if (c.name === 'resolvers' && !c.children) x.resolvers = args;
+    else if (c.name === 'allow_wildcard_names' && !args.length && !c.children) x.wildcard = true;
+    else if (c.name === 'sign_with_root' && !args.length && !c.children) x.sign_with_root = true;
+    else if ((c.name === 'allow' || c.name === 'deny') && !args.length && c.children && c.children.every(k => ['domains', 'ip_ranges'].includes(k.name) && !k.children)) {
+      for (const k of c.children) x[c.name][k.name].push(...k.args.map(tv));
+    } else if (ext && revOption(c, rev, flags, text)) continue;
+    else x.extra.push(rawSlice(text, c));
+  }
+  revMode(rev, flags);
+  Object.assign(a, x, { rev });
+  return true;
+}
+
 function matcherFromNode(n) {
   const conds = [];
   const fromTokens = (name, args) => {
@@ -234,9 +337,45 @@ export function siteFromModel(m) {
   L.push(`${addrs.join(', ') || 'example.com'} {`);
   if (m.sentinel.on) L.push(I + 'sentinel' + (m.sentinel.policy ? ' ' + m.sentinel.policy : ''));
   switch (m.tls.mode) {
-    case 'internal': L.push(I + 'tls internal'); break;
+    case 'internal': {
+      const t = m.tls;
+      const rl = revLines(t.rev);
+      const opts = [...(t.ca && t.ca !== 'local' ? ['ca ' + t.ca] : []), ...(t.lifetime ? ['lifetime ' + t.lifetime] : []), ...(t.sign_with_root ? ['sign_with_root'] : []), ...rl];
+      if (!opts.length) { L.push(I + 'tls internal'); break; }
+      L.push(I + 'tls {', I + I + 'issuer ' + (rl.length ? 'internal_extended' : 'internal') + ' {', ...opts.map(o => I + I + I + o), I + I + '}', I + '}');
+      break;
+    }
     case 'email': if (m.tls.email) L.push(I + 'tls ' + m.tls.email); break;
     case 'files': if (m.tls.cert && m.tls.key) L.push(I + `tls ${q(m.tls.cert)} ${q(m.tls.key)}`); break;
+  }
+  if (m.acme.on) {
+    const a = m.acme;
+    const rl = revLines(a.rev);
+    const opts = [];
+    if (a.ca && a.ca !== 'local') opts.push('ca ' + a.ca);
+    if (a.lifetime) opts.push('lifetime ' + a.lifetime);
+    if (a.challenges.length) opts.push('challenges ' + a.challenges.join(' '));
+    const res = a.resolvers.map(x => x.trim()).filter(Boolean);
+    if (res.length) opts.push('resolvers ' + res.join(' '));
+    if (a.wildcard) opts.push('allow_wildcard_names');
+    for (const k of ['allow', 'deny']) {
+      const d = a[k].domains.map(x => x.trim()).filter(Boolean), r = a[k].ip_ranges.map(x => x.trim()).filter(Boolean);
+      if (!d.length && !r.length) continue;
+      opts.push(k + ' {');
+      if (d.length) opts.push('\tdomains ' + d.join(' '));
+      if (r.length) opts.push('\tip_ranges ' + r.join(' '));
+      opts.push('}');
+    }
+    if (a.sign_with_root) opts.push('sign_with_root');
+    opts.push(...rl.flatMap(x => x.split('\n')), ...a.extra.flatMap(x => x.split('\n')));
+    const name = rl.length ? 'acme_server_extended' : 'acme_server';
+    if (opts.length) L.push(I + name + ' {', ...opts.map(o => I + I + o), I + '}');
+    else L.push(I + name);
+  }
+  if (m.pki.on) {
+    const o = ['crl_validity', 'ocsp_validity'].filter(k => m.pki[k]).map(k => k + ' ' + m.pki[k]);
+    if (o.length) L.push(I + 'sentinel_pki {', ...o.map(x => I + I + x), I + '}');
+    else L.push(I + 'sentinel_pki');
   }
   if (m.encode) L.push(I + 'encode zstd gzip');
   const hdrs = [...(m.headers.security ? SECURITY_HEADERS : []), ...m.headers.custom.filter(([k]) => k.trim())];
@@ -328,4 +467,17 @@ export function siteFromModel(m) {
   if (m.extras.trim()) for (const l of m.extras.replace(/\s+$/, '').split('\n')) L.push(l.trim() ? I + l : '');
   L.push('}');
   return L.join('\n');
+}
+
+/** CA ids defined in the global options (pki › ca) of a Caddyfile text. */
+export function caIDs(text) {
+  const ids = [];
+  try {
+    const g = parse(text).nodes.find(n => n.kind === 'global');
+    for (const p of g?.children || []) {
+      if (p.name !== 'pki') continue;
+      for (const c of p.children || []) if (c.name === 'ca') ids.push(c.args.length ? tv(c.args[0]) : 'local');
+    }
+  } catch { /* unparsable: no list */ }
+  return ids;
 }
