@@ -40,6 +40,16 @@ Sperrinformationen für die interne CA: RFC 9608, Sperrliste (CRL) und OCSP. Han
   - Das Audit-Log vermerkt die Sperre.
 - Liste „Ausgestellte Zertifikate“ mit Spalte „Sperrinfo“. Die Details zeigen CRL- und OCSP-Adressen sowie wer wann aus welchem Grund gesperrt hat.
 
+### Build
+
+- govulncheck in CI und Release auf v1.11.0 angehoben. v1.1.4 stürzte bei Go 1.27 bei der Analyse ab („unexpected expr: *ast.KeyValueExpr“) und brach den Release ab.
+- Go 1.27.5 (`toolchain go1.27.5` in allen go.mod) behebt GO-2026-7037, -7038, -7039, -7049, -7051 und -7052 in `net/http`, `encoding/json` und `mime/multipart`.
+- Abhängigkeiten mit bekannten, erreichbaren Schwachstellen angehoben:
+  - `golang.org/x/net` v0.64.0 (GO-2026-7051, -7052)
+  - OpenTelemetry v1.47.0 (GO-2026-6974, -6975)
+  - `github.com/klauspost/compress` v1.20.2 (GO-2026-6865)
+- `github.com/smallstep/certificates` (Caddys interne CA) auf denselben Stand wie Caddys Hauptzweig (v0.30.3-0.20261105213751-6d5a251fbe01). Damit entfällt `go-jose/v3`, für dessen Schwachstellen GO-2026-6810 bis -6813 es keine Korrektur gibt. Die CA nutzt jetzt `go-jose/v4` v4.1.9.
+
 ### Hinweise
 
 - Caddy (und bei entfernten Instanzen den Agenten) mit dieser Version bauen. Ohne das Modul zeigt das Panel einen Hinweis und bietet keine Umstellung an.
