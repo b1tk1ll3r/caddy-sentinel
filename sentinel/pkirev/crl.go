@@ -71,7 +71,7 @@ func (s *caState) crlFor(ctx context.Context, ski string, validity time.Duration
 		return nil, ErrIssuerExpired
 	}
 	var entries []x509.RevocationListEntry
-	for _, r := range s.revs {
+	for _, r := range s.allRevs() {
 		if r.Issuer != ski {
 			continue
 		}

@@ -5,14 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 	"time"
 
@@ -60,22 +58,8 @@ type ExtendedIssuer struct {
 	Lifetime     caddy.Duration `json:"lifetime,omitempty"`
 	SignWithRoot bool           `json:"sign_with_root,omitempty"`
 
-	// RFC 9608: the certificate says that no revocation information is
-	// available (for short-lived certificates). Excludes CRL and OCSP.
-	NoRevAvail bool `json:"no_rev_avail,omitempty"`
-
-	// Base address of a site with the sentinel_pki handler. The CRL,
-	// OCSP and CA certificate addresses are derived from it.
-	PKIURL    string `json:"pki_url,omitempty"`
-	CRL       bool   `json:"crl,omitempty"`
-	OCSP      bool   `json:"ocsp,omitempty"`
-	CAIssuers bool   `json:"ca_issuers,omitempty"`
-
-	// Additional addresses ({ca} and {ski} are replaced by the CA ID and
-	// the key identifier of the issuing certificate).
-	CRLDistributionPoints  []string `json:"crl_distribution_points,omitempty"`
-	OCSPServers            []string `json:"ocsp_servers,omitempty"`
-	IssuingCertificateURLs []string `json:"issuing_certificate_urls,omitempty"`
+	// Revocation information (RFC 9608, CRL, OCSP, AIA).
+	RevExt
 
 	ca     *caddypki.CA
 	st     *caState
@@ -91,39 +75,11 @@ func (ExtendedIssuer) CaddyModule() caddy.ModuleInfo {
 	}
 }
 
-func checkURL(raw string, placeholders bool) error {
-	t := raw
-	if placeholders {
-		t = strings.NewReplacer("{ca}", "ca", "{ski}", "00").Replace(t)
-	}
-	u, err := url.Parse(t)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-		return fmt.Errorf("ungültige Adresse %q (erwartet http://host/pfad)", raw)
-	}
-	return nil
-}
-
 // Validate checks the combination of options (RFC 9608 2: a certificate
 // with noRevAvail must not point to a CRL or an OCSP responder).
 func (iss *ExtendedIssuer) Validate() error {
-	hasRev := iss.CRL || iss.OCSP || len(iss.CRLDistributionPoints) > 0 || len(iss.OCSPServers) > 0
-	if iss.NoRevAvail && hasRev {
-		return errors.New("no_rev_avail (RFC 9608) schließt CRL und OCSP aus")
-	}
-	if (iss.CRL || iss.OCSP || iss.CAIssuers) && iss.PKIURL == "" {
-		return errors.New("crl, ocsp und ca_issuers brauchen pki_url")
-	}
-	if iss.PKIURL != "" {
-		if err := checkURL(iss.PKIURL, false); err != nil {
-			return fmt.Errorf("pki_url: %v", err)
-		}
-	}
-	for _, l := range [][]string{iss.CRLDistributionPoints, iss.OCSPServers, iss.IssuingCertificateURLs} {
-		for _, u := range l {
-			if err := checkURL(u, true); err != nil {
-				return err
-			}
-		}
+	if err := iss.RevExt.validate(); err != nil {
+		return err
 	}
 	if iss.CA != "" && !ValidCAID(iss.CA) {
 		return fmt.Errorf("ungültige CA-ID %q", iss.CA)
@@ -140,7 +96,6 @@ func (iss *ExtendedIssuer) Provision(ctx caddy.Context) error {
 	if iss.Lifetime == 0 {
 		iss.Lifetime = caddy.Duration(defaultLifetime)
 	}
-	iss.PKIURL = strings.TrimRight(iss.PKIURL, "/")
 	if err := iss.Validate(); err != nil {
 		return err
 	}
@@ -171,44 +126,10 @@ func (iss *ExtendedIssuer) Provision(ctx caddy.Context) error {
 // IssuerKey returns the unique issuer key (storage area of the certificates).
 func (iss ExtendedIssuer) IssuerKey() string { return iss.ikey }
 
-// Mode: short description of the extensions (also used by the panel).
-func (iss ExtendedIssuer) Mode() string {
-	switch {
-	case iss.NoRevAvail:
-		return "norevavail"
-	case (iss.CRL || len(iss.CRLDistributionPoints) > 0) && (iss.OCSP || len(iss.OCSPServers) > 0):
-		return "crl+ocsp"
-	case iss.CRL || len(iss.CRLDistributionPoints) > 0:
-		return "crl"
-	case iss.OCSP || len(iss.OCSPServers) > 0:
-		return "ocsp"
-	}
-	return ""
-}
-
 // URLs returns the addresses that go into a certificate signed by the
 // certificate with the given SKI.
 func (iss ExtendedIssuer) URLs(ski string) (crl, ocspURLs, caIssuers []string) {
-	rep := strings.NewReplacer("{ca}", iss.CA, "{ski}", ski)
-	if iss.CRL {
-		crl = append(crl, iss.PKIURL+"/crl/"+iss.CA+"/"+ski+".crl")
-	}
-	for _, u := range iss.CRLDistributionPoints {
-		crl = append(crl, rep.Replace(u))
-	}
-	if iss.OCSP {
-		ocspURLs = append(ocspURLs, iss.PKIURL+"/ocsp/"+iss.CA)
-	}
-	for _, u := range iss.OCSPServers {
-		ocspURLs = append(ocspURLs, rep.Replace(u))
-	}
-	if iss.CAIssuers {
-		caIssuers = append(caIssuers, iss.PKIURL+"/ca/"+iss.CA+"/"+ski+".crt")
-	}
-	for _, u := range iss.IssuingCertificateURLs {
-		caIssuers = append(caIssuers, rep.Replace(u))
-	}
-	return
+	return iss.RevExt.urls(iss.CA, ski)
 }
 
 // extModifier sets lifetime and extensions before smallstep signs.
@@ -221,21 +142,7 @@ type extModifier struct {
 func (m extModifier) Modify(cert *x509.Certificate, _ provisioner.SignOptions) error {
 	cert.NotBefore = time.Now()
 	cert.NotAfter = cert.NotBefore.Add(m.lifetime)
-	ski := hex.EncodeToString(m.signer.SubjectKeyId)
-	crl, ocspURLs, caIssuers := m.iss.URLs(ski)
-	cert.CRLDistributionPoints = crl
-	cert.OCSPServer = ocspURLs
-	cert.IssuingCertificateURL = caIssuers
-	ext := cert.ExtraExtensions[:0]
-	for _, e := range cert.ExtraExtensions {
-		if !e.Id.Equal(OIDNoRevAvail) {
-			ext = append(ext, e)
-		}
-	}
-	if m.iss.NoRevAvail {
-		ext = append(ext, pkix.Extension{Id: OIDNoRevAvail, Critical: false, Value: noRevAvailValue})
-	}
-	cert.ExtraExtensions = ext
+	m.iss.RevExt.apply(cert, m.iss.CA, m.signer)
 	return nil
 }
 
@@ -295,7 +202,9 @@ func (iss ExtendedIssuer) Issue(ctx context.Context, csr *x509.CertificateReques
 	return &certmagic.IssuedCertificate{Certificate: buf.Bytes()}, nil
 }
 
-func leafNames(c *x509.Certificate) []string {
+func leafNames(c *x509.Certificate) []string { return leafNamesOf(c) }
+
+func leafNamesOf(c *x509.Certificate) []string {
 	out := append([]string(nil), c.DNSNames...)
 	for _, ip := range c.IPAddresses {
 		out = append(out, ip.String())
@@ -346,38 +255,12 @@ func (iss *ExtendedIssuer) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			}
 		case "sign_with_root":
 			err = flag(&iss.SignWithRoot)
-		case "no_rev_avail":
-			err = flag(&iss.NoRevAvail)
-		case "pki_url":
-			if !d.AllArgs(&iss.PKIURL) {
-				return d.ArgErr()
-			}
-		case "crl":
-			err = flag(&iss.CRL)
-		case "ocsp":
-			err = flag(&iss.OCSP)
-		case "ca_issuers":
-			err = flag(&iss.CAIssuers)
-		case "crl_distribution_point":
-			args := d.RemainingArgs()
-			if len(args) == 0 {
-				return d.ArgErr()
-			}
-			iss.CRLDistributionPoints = append(iss.CRLDistributionPoints, args...)
-		case "ocsp_server":
-			args := d.RemainingArgs()
-			if len(args) == 0 {
-				return d.ArgErr()
-			}
-			iss.OCSPServers = append(iss.OCSPServers, args...)
-		case "issuing_certificate_url":
-			args := d.RemainingArgs()
-			if len(args) == 0 {
-				return d.ArgErr()
-			}
-			iss.IssuingCertificateURLs = append(iss.IssuingCertificateURLs, args...)
 		default:
-			return d.Errf("unrecognized subdirective '%s'", d.Val())
+			handled, perr := iss.RevExt.parseOption(d)
+			if !handled {
+				return d.Errf("unrecognized subdirective '%s'", d.Val())
+			}
+			err = perr
 		}
 		if err != nil {
 			return err

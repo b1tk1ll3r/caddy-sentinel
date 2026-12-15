@@ -359,6 +359,23 @@ git add scripts/release-signing.pub scripts/install.sh scripts/update.sh && git 
 shred -u caddy-sentinel-release
 ```
 
+**Unter Windows** erledigt `scripts/setup-release-signing.ps1` die Schritte 1 bis 4 in PowerShell.
+
+Voraussetzungen:
+
+- OpenSSH-Client: In Windows 10/11 enthalten, sonst unter *Einstellungen › Optionale Features*.
+- GitHub CLI: `winget install GitHub.cli`, danach `gh auth login`.
+- Git.
+
+Im Wurzelverzeichnis des Repositorys:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup-release-signing.ps1
+git push origin main
+```
+
+Das Skript erzeugt den Schlüssel und hinterlegt das Secret mit LF-Zeilenenden. Den öffentlichen Schlüssel trägt es so ein, dass die Zeilenenden der Bash-Skripte erhalten bleiben. Zum Sichern öffnet es den Ordner mit dem privaten Schlüssel und löscht ihn erst nach deiner Bestätigung. Zum Schluss committet es die drei Dateien.
+
 Ab dem nächsten Tag signiert die Release-Action `SHA256SUMS` und prüft die Signatur gleich gegen den Schlüssel in `update.sh`. Fehlt das Secret, obwohl die Skripte einen Schlüssel enthalten, bricht das Release ab – sonst würden alle Updates an der fehlenden Signatur scheitern. Die CI prüft, dass `install.sh`, `update.sh` und `scripts/release-signing.pub` denselben Schlüssel enthalten.
 
 Selbst prüfen: `printf 'caddy-sentinel-release namespaces="caddy-sentinel-release" %s\n' "$(cat scripts/release-signing.pub)" > allowed_signers` und `ssh-keygen -Y verify -f allowed_signers -I caddy-sentinel-release -n caddy-sentinel-release -s SHA256SUMS.sig < SHA256SUMS`.

@@ -68,6 +68,7 @@ type ACMEEndpoint struct {
 	Lifetime     string          `json:"lifetime"`
 	SignWithRoot bool            `json:"sign_with_root,omitempty"`
 	Policy       json.RawMessage `json:"policy,omitempty"`
+	Extended     bool            `json:"extended,omitempty"` // acme_server_extended (revocation information)
 }
 
 type IssuedCert struct {
@@ -715,7 +716,7 @@ func (e *Engine) caddyPKIConfig(ctx context.Context, admin *caddyx.Admin) pkiCon
 				walk(x, hosts)
 			}
 		case map[string]any:
-			if h, _ := t["handler"].(string); h == "acme_server" {
+			if h, _ := t["handler"].(string); h == "acme_server" || h == "acme_server_extended" {
 				ca, _ := t["ca"].(string)
 				if ca == "" {
 					ca = "local"
@@ -737,6 +738,7 @@ func (e *Engine) caddyPKIConfig(ctx context.Context, admin *caddyx.Admin) pkiCon
 					ep.Directory = strings.TrimRight(prefix, "/") + "/" + ca + "/directory"
 				}
 				ep.SignWithRoot, _ = t["sign_with_root"].(bool)
+				ep.Extended = h == "acme_server_extended"
 				if p, ok := t["policy"]; ok {
 					ep.Policy, _ = json.Marshal(p)
 				}

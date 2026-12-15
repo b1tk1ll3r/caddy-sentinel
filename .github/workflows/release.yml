@@ -246,7 +246,8 @@ jobs:
           fi
           key=$(umask 077 && mktemp)
           trap 'rm -f "$key"' EXIT
-          printf '%s\n' "$SIGNING_KEY" >"$key"
+          # CR entfernen: ein unter Windows hinterlegtes Secret hat sonst CRLF
+          printf '%s\n' "$SIGNING_KEY" | tr -d '\r' >"$key"
           ssh-keygen -Y sign -f "$key" -n "$ns" SHA256SUMS
           # Gegenprobe mit dem Schlüssel, den install.sh/update.sh prüfen
           printf '%s\n' "$pub" | awk -v ns="$ns" 'NF && $1 !~ /^#/ { print ns " namespaces=\"" ns "\" " $0 }' >allowed_signers

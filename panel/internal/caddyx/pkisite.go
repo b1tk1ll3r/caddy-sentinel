@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -34,6 +35,7 @@ func ValidRevMode(m string) bool {
 type IssuerSpec struct {
 	Mode         string `json:"mode"`
 	PKIURL       string `json:"pki_url,omitempty"`
+	OCSPURL      string `json:"ocsp_url,omitempty"` // own address for OCSP (e.g. http://ocsp.firma.lan), else PKIURL
 	CAIssuers    bool   `json:"ca_issuers,omitempty"`
 	CA           string `json:"ca,omitempty"`
 	Lifetime     string `json:"lifetime,omitempty"`
@@ -63,6 +65,7 @@ type PKIDistribution struct {
 // PKIConfig is what the running configuration says about the internal CA.
 type PKIConfig struct {
 	Sites        []PKISite         `json:"sites"`
+	ACME         []PKIACME         `json:"acme"`
 	Distribution []PKIDistribution `json:"distribution"`
 	// the catch-all policy uses the internal CA (global local_certs)
 	DefaultInternal bool `json:"default_internal,omitempty"`
@@ -78,6 +81,204 @@ func durString(v any) string {
 	return ""
 }
 
+// revCollect gathers the revocation options of an issuer or ACME server.
+type revCollect struct {
+	noRev, crl, ocsp, caIss bool
+	pkiURL                  string
+	cdps, ocsps, ais        []string
+}
+
+var (
+	reCDP  = regexp.MustCompile(`^(https?://[^/{}]+(?:/[^{}]*)?)/crl/\{ca\}/\{ski\}\.crl$`)
+	reOCSP = regexp.MustCompile(`^(https?://[^/{}]+(?:/[^{}]*)?)/ocsp/\{ca\}$`)
+	reAIA  = regexp.MustCompile(`^(https?://[^/{}]+(?:/[^{}]*)?)/ca/\{ca\}/\{ski\}\.crt$`)
+)
+
+// apply fills the revocation part of sp. Own addresses in the form the
+// panel writes them (base/crl/{ca}/{ski}.crl, base/ocsp/{ca},
+// base/ca/{ca}/{ski}.crt) are understood; anything else is "custom".
+func (rc revCollect) apply(sp *IssuerSpec) {
+	sp.PKIURL = strings.TrimRight(rc.pkiURL, "/")
+	crl, oc, ai := rc.crl, rc.ocsp, rc.caIss
+	base := func(re *regexp.Regexp, l []string) (string, bool) {
+		if len(l) != 1 {
+			return "", len(l) == 0
+		}
+		m := re.FindStringSubmatch(l[0])
+		if m == nil {
+			return "", false
+		}
+		return m[1], true
+	}
+	if b, ok := base(reCDP, rc.cdps); !ok {
+		sp.Custom = true
+	} else if b != "" {
+		if sp.PKIURL == "" {
+			sp.PKIURL = b
+		}
+		if b == sp.PKIURL {
+			crl = true
+		} else {
+			sp.Custom = true
+		}
+	}
+	if b, ok := base(reAIA, rc.ais); !ok {
+		sp.Custom = true
+	} else if b != "" {
+		if sp.PKIURL == "" {
+			sp.PKIURL = b
+		}
+		if b == sp.PKIURL {
+			ai = true
+		} else {
+			sp.Custom = true
+		}
+	}
+	if b, ok := base(reOCSP, rc.ocsps); !ok {
+		sp.Custom = true
+	} else if b != "" {
+		oc = true
+		if b != sp.PKIURL {
+			sp.OCSPURL = b
+		}
+	}
+	sp.CAIssuers = ai
+	switch {
+	case rc.noRev:
+		sp.Mode = RevModeNoRevAvail
+	case crl && oc:
+		sp.Mode = RevModeCRLOCSP
+	case crl:
+		sp.Mode = RevModeCRL
+	case oc:
+		sp.Mode = RevModeOCSP
+	default:
+		sp.Mode = RevModeStandard
+	}
+}
+
+func revFromJSON(m map[string]any) revCollect {
+	b := func(k string) bool { v, _ := m[k].(bool); return v }
+	l := func(k string) []string {
+		var out []string
+		if v, ok := m[k].([]any); ok {
+			for _, x := range v {
+				if s, ok := x.(string); ok {
+					out = append(out, s)
+				}
+			}
+		}
+		return out
+	}
+	rc := revCollect{noRev: b("no_rev_avail"), crl: b("crl"), ocsp: b("ocsp"), caIss: b("ca_issuers"),
+		cdps: l("crl_distribution_points"), ocsps: l("ocsp_servers"), ais: l("issuing_certificate_urls")}
+	rc.pkiURL, _ = m["pki_url"].(string)
+	return rc
+}
+
+// option reads one revocation line of a Caddyfile block; false for other
+// options.
+func (rc *revCollect) option(o []string) bool {
+	switch o[0] {
+	case "no_rev_avail":
+		rc.noRev = true
+	case "crl":
+		rc.crl = true
+	case "ocsp":
+		rc.ocsp = true
+	case "ca_issuers":
+		rc.caIss = true
+	case "pki_url":
+		if len(o) == 2 {
+			rc.pkiURL = o[1]
+		}
+	case "crl_distribution_point":
+		rc.cdps = append(rc.cdps, o[1:]...)
+	case "ocsp_server":
+		rc.ocsps = append(rc.ocsps, o[1:]...)
+	case "issuing_certificate_url":
+		rc.ais = append(rc.ais, o[1:]...)
+	default:
+		return false
+	}
+	return true
+}
+
+var revOptionNames = map[string]bool{"no_rev_avail": true, "crl": true, "ocsp": true, "ca_issuers": true, "pki_url": true,
+	"crl_distribution_point": true, "ocsp_server": true, "issuing_certificate_url": true}
+
+// revLines: the revocation options for sp (without CA, lifetime …).
+func revLines(sp IssuerSpec) []string {
+	var opts []string
+	ocspOwn := sp.OCSPURL != "" && sp.OCSPURL != sp.PKIURL
+	crl := sp.Mode == RevModeCRL || sp.Mode == RevModeCRLOCSP
+	oc := sp.Mode == RevModeOCSP || sp.Mode == RevModeCRLOCSP
+	if sp.Mode == RevModeNoRevAvail {
+		opts = append(opts, "no_rev_avail")
+		oc, crl = false, false
+	}
+	if sp.Mode == RevModeStandard {
+		return nil
+	}
+	if sp.PKIURL != "" && (crl || sp.CAIssuers || (oc && !ocspOwn)) {
+		opts = append(opts, "pki_url "+sp.PKIURL)
+	}
+	if crl {
+		opts = append(opts, "crl")
+	}
+	if oc {
+		if ocspOwn {
+			opts = append(opts, "ocsp_server "+sp.OCSPURL+"/ocsp/{ca}")
+		} else {
+			opts = append(opts, "ocsp")
+		}
+	}
+	if sp.CAIssuers && sp.PKIURL != "" {
+		opts = append(opts, "ca_issuers")
+	}
+	return opts
+}
+
+// normRevSpec checks and normalizes the addresses of a wanted spec.
+func normRevSpec(want *IssuerSpec) error {
+	if !ValidRevMode(want.Mode) {
+		return fmt.Errorf("unbekannter Modus %q", want.Mode)
+	}
+	if want.Mode == RevModeStandard {
+		want.PKIURL, want.OCSPURL, want.CAIssuers = "", "", false
+		return nil
+	}
+	crl := want.Mode == RevModeCRL || want.Mode == RevModeCRLOCSP
+	oc := want.Mode == RevModeOCSP || want.Mode == RevModeCRLOCSP
+	if want.Mode == RevModeNoRevAvail {
+		want.OCSPURL = ""
+		if !want.CAIssuers {
+			want.PKIURL = ""
+		}
+	}
+	if !oc {
+		want.OCSPURL = ""
+	}
+	if want.OCSPURL != "" {
+		u, err := CheckPKIURL(want.OCSPURL)
+		if err != nil {
+			return fmt.Errorf("OCSP: %v", err)
+		}
+		want.OCSPURL = u.String()
+	}
+	if crl || want.CAIssuers || (oc && want.OCSPURL == "") || want.PKIURL != "" {
+		u, err := CheckPKIURL(want.PKIURL)
+		if err != nil {
+			return err
+		}
+		want.PKIURL = u.String()
+	}
+	if want.OCSPURL == want.PKIURL {
+		want.OCSPURL = ""
+	}
+	return nil
+}
+
 func specFromJSON(m map[string]any) (string, IssuerSpec) {
 	mod, _ := m["module"].(string)
 	sp := IssuerSpec{Mode: RevModeStandard}
@@ -89,29 +290,14 @@ func specFromJSON(m map[string]any) (string, IssuerSpec) {
 	if mod != "internal_extended" {
 		return mod, sp
 	}
-	b := func(k string) bool { v, _ := m[k].(bool); return v }
-	l := func(k string) bool { v, _ := m[k].([]any); return len(v) > 0 }
-	sp.PKIURL, _ = m["pki_url"].(string)
-	sp.CAIssuers = b("ca_issuers")
-	sp.Custom = l("crl_distribution_points") || l("ocsp_servers") || l("issuing_certificate_urls")
-	crl, oc := b("crl") || l("crl_distribution_points"), b("ocsp") || l("ocsp_servers")
-	switch {
-	case b("no_rev_avail"):
-		sp.Mode = RevModeNoRevAvail
-	case crl && oc:
-		sp.Mode = RevModeCRLOCSP
-	case crl:
-		sp.Mode = RevModeCRL
-	case oc:
-		sp.Mode = RevModeOCSP
-	}
+	revFromJSON(m).apply(&sp)
 	return mod, sp
 }
 
 // PKIAudit reads the sites of the internal CA and the distribution points
 // from Caddy's JSON configuration.
 func PKIAudit(cfg json.RawMessage) PKIConfig {
-	out := PKIConfig{Sites: []PKISite{}, Distribution: []PKIDistribution{}}
+	out := PKIConfig{Sites: []PKISite{}, ACME: []PKIACME{}, Distribution: []PKIDistribution{}}
 	var root struct {
 		Apps struct {
 			TLS struct {
@@ -186,6 +372,25 @@ func PKIAudit(cfg json.RawMessage) PKIConfig {
 					if len(hs) > 0 {
 						hosts = hs
 					}
+				}
+				if h, _ := t["handler"].(string); h == "acme_server" || h == "acme_server_extended" {
+					a := PKIACME{Hosts: hosts, Extended: h == "acme_server_extended", Spec: IssuerSpec{Mode: RevModeStandard}}
+					if hs, _ := t["host"].(string); hs != "" {
+						a.Hosts = []string{hs}
+					}
+					if a.Hosts == nil {
+						a.Hosts = []string{}
+					}
+					a.Spec.CA, _ = t["ca"].(string)
+					a.Spec.SignWithRoot, _ = t["sign_with_root"].(bool)
+					if v, ok := t["lifetime"]; ok {
+						a.Spec.Lifetime = durString(v)
+					}
+					if a.Extended {
+						revFromJSON(t).apply(&a.Spec)
+					}
+					out.ACME = append(out.ACME, a)
+					return
 				}
 				if h, _ := t["handler"].(string); h == "sentinel_pki" {
 					d := PKIDistribution{Server: n, Hosts: hosts, Listen: srv.Listen, HTTPS: len(srv.TLSConnectionPolicies) > 0}
@@ -350,8 +555,7 @@ func (sc *tlsScan) currentSpec(implicit bool) (IssuerSpec, *issuerScan, error) {
 	if len(sc.args) == 1 || len(is.args) != 1 || (is.args[0] != "internal" && is.args[0] != "internal_extended") {
 		return sp, nil, ErrNotInternal
 	}
-	ext := is.args[0] == "internal_extended"
-	crl, oc := false, false
+	var rc revCollect
 	for _, o := range is.opts {
 		switch o[0] {
 		case "ca":
@@ -364,34 +568,13 @@ func (sc *tlsScan) currentSpec(implicit bool) (IssuerSpec, *issuerScan, error) {
 			}
 		case "sign_with_root":
 			sp.SignWithRoot = true
-		case "no_rev_avail":
-			sp.Mode = RevModeNoRevAvail
-		case "pki_url":
-			if len(o) == 2 {
-				sp.PKIURL = o[1]
-			}
-		case "crl":
-			crl = true
-		case "ocsp":
-			oc = true
-		case "ca_issuers":
-			sp.CAIssuers = true
-		case "crl_distribution_point", "ocsp_server", "issuing_certificate_url":
-			sp.Custom = true
 		default:
-			return sp, nil, fmt.Errorf("unbekannte issuer-Option %q – bitte im Editor anpassen", o[0])
+			if is.args[0] != "internal_extended" || !rc.option(o) {
+				return sp, nil, fmt.Errorf("unbekannte issuer-Option %q – bitte im Editor anpassen", o[0])
+			}
 		}
 	}
-	if ext && sp.Mode != RevModeNoRevAvail {
-		switch {
-		case crl && oc:
-			sp.Mode = RevModeCRLOCSP
-		case crl:
-			sp.Mode = RevModeCRL
-		case oc:
-			sp.Mode = RevModeOCSP
-		}
-	}
+	rc.apply(&sp)
 	return sp, is, nil
 }
 
@@ -449,24 +632,7 @@ func issuerLines(sp IssuerSpec, ind string) []string {
 	if sp.SignWithRoot {
 		opts = append(opts, "sign_with_root")
 	}
-	switch sp.Mode {
-	case RevModeNoRevAvail:
-		opts = append(opts, "no_rev_avail")
-		if sp.CAIssuers && sp.PKIURL != "" {
-			opts = append(opts, "pki_url "+sp.PKIURL, "ca_issuers")
-		}
-	case RevModeCRL, RevModeOCSP, RevModeCRLOCSP:
-		opts = append(opts, "pki_url "+sp.PKIURL)
-		if sp.Mode != RevModeOCSP {
-			opts = append(opts, "crl")
-		}
-		if sp.Mode != RevModeCRL {
-			opts = append(opts, "ocsp")
-		}
-		if sp.CAIssuers {
-			opts = append(opts, "ca_issuers")
-		}
-	}
+	opts = append(opts, revLines(sp)...)
 	if len(opts) == 0 {
 		return []string{ind + "issuer " + mod}
 	}
@@ -483,19 +649,8 @@ func issuerLines(sp IssuerSpec, ind string) []string {
 // implicit: the site gets its certificate from the internal CA without a
 // tls directive (global local_certs).
 func SetSiteIssuer(src, host string, want IssuerSpec, implicit bool) (string, bool, error) {
-	if !ValidRevMode(want.Mode) {
-		return src, false, fmt.Errorf("unbekannter Modus %q", want.Mode)
-	}
-	needURL := want.Mode == RevModeCRL || want.Mode == RevModeOCSP || want.Mode == RevModeCRLOCSP || (want.Mode == RevModeNoRevAvail && want.CAIssuers)
-	if needURL {
-		u, err := CheckPKIURL(want.PKIURL)
-		if err != nil {
-			return src, false, err
-		}
-		want.PKIURL = u.String()
-	}
-	if want.Mode == RevModeStandard {
-		want.PKIURL, want.CAIssuers = "", false
+	if err := normRevSpec(&want); err != nil {
+		return src, false, err
 	}
 	blk, err := findSite(src, host)
 	if err != nil {
@@ -641,4 +796,236 @@ func AddPKISite(src, pkiURL string) (string, bool, error) {
 	block := fmt.Sprintf("\n# Sperrinformationen der internen CA (CRL, OCSP, CA-Zertifikate) – von Caddy Sentinel angelegt\n%s {\n\tsentinel_pki\n}\n", addr)
 	res := strings.TrimRight(src, "\n") + "\n" + block
 	return res, true, nil
+}
+
+// ---------------------------------------------------------------- ACME server
+
+// ErrNoACME: the site block has no acme_server.
+var ErrNoACME = errors.New("kein acme_server in diesem Site-Block")
+
+// PKIACME: an ACME server in the running configuration.
+type PKIACME struct {
+	Hosts    []string   `json:"hosts"`
+	Extended bool       `json:"extended"` // acme_server_extended
+	Spec     IssuerSpec `json:"spec"`
+}
+
+type acmeScan struct {
+	count       int
+	line        int
+	name        string
+	open, close int
+	opts        []acmeOpt
+	badFmt      bool
+}
+
+type acmeOpt struct {
+	line   int
+	toks   []string
+	nested bool
+}
+
+func scanACME(src string, blk *Block) (*acmeScan, error) {
+	toks, err := caddyfile.Tokenize([]byte(src), "Caddyfile")
+	if err != nil {
+		return nil, err
+	}
+	sc := &acmeScan{}
+	depth, prevLine := 0, -1
+	in := false
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+		lineStart := t.Line != prevLine
+		prevLine = t.Line + t.NumLineBreaks()
+		open, close := !t.Quoted() && t.Text == "{", !t.Quoted() && t.Text == "}"
+		if t.Line < blk.OpenLine || t.Line > blk.End {
+			if open {
+				depth++
+			} else if close {
+				depth--
+			}
+			continue
+		}
+		switch {
+		case open:
+			depth++
+			if in && depth == 2 && sc.open == 0 {
+				sc.open = t.Line
+			}
+			if in && depth == 3 && len(sc.opts) > 0 {
+				sc.opts[len(sc.opts)-1].nested = true
+			}
+			continue
+		case close:
+			depth--
+			if in && depth == 1 && sc.open != 0 && sc.close == 0 {
+				sc.close = t.Line
+				in = false
+			}
+			continue
+		}
+		if depth == 1 && lineStart {
+			in = false
+			if t.Text == "acme_server" || t.Text == "acme_server_extended" {
+				sc.count++
+				sc.line, sc.name, in = t.Line, t.Text, true
+			}
+			continue
+		}
+		if in && depth == 2 && lineStart {
+			o := acmeOpt{line: t.Line, toks: []string{t.Text}}
+			for j := i + 1; j < len(toks) && toks[j].Line == t.Line && toks[j].Text != "{"; j++ {
+				o.toks = append(o.toks, toks[j].Text)
+			}
+			sc.opts = append(sc.opts, o)
+		}
+	}
+	if sc.open != 0 && (sc.open != sc.line || sc.close == 0 || sc.close == sc.open) {
+		sc.badFmt = true
+	}
+	return sc, nil
+}
+
+func (sc *acmeScan) spec() IssuerSpec {
+	sp := IssuerSpec{Mode: RevModeStandard}
+	var rc revCollect
+	for _, o := range sc.opts {
+		switch o.toks[0] {
+		case "ca":
+			if len(o.toks) == 2 {
+				sp.CA = o.toks[1]
+			}
+		case "lifetime":
+			if len(o.toks) == 2 {
+				sp.Lifetime = o.toks[1]
+			}
+		case "sign_with_root":
+			sp.SignWithRoot = true
+		default:
+			if sc.name == "acme_server_extended" {
+				rc.option(o.toks)
+			}
+		}
+	}
+	rc.apply(&sp)
+	return sp
+}
+
+// ACMEServerSpec returns the revocation settings of the ACME server in the
+// site serving host.
+func ACMEServerSpec(src, host string) (IssuerSpec, error) {
+	blk, err := findSite(src, host)
+	if err != nil {
+		return IssuerSpec{}, err
+	}
+	sc, err := scanACME(src, blk)
+	if err != nil {
+		return IssuerSpec{}, err
+	}
+	if sc.count == 0 {
+		return IssuerSpec{}, ErrNoACME
+	}
+	return sc.spec(), nil
+}
+
+// SetACMEServer gives the ACME server in the site serving host the wanted
+// revocation settings. It switches "acme_server" to
+// "acme_server_extended" (same options, same database) and never back:
+// Caddy's acme_server opens its database while the old handler still holds
+// it, so a reload in that direction would fail. All other options stay.
+func SetACMEServer(src, host string, want IssuerSpec) (string, bool, error) {
+	if err := normRevSpec(&want); err != nil {
+		return src, false, err
+	}
+	blk, err := findSite(src, host)
+	if err != nil {
+		return src, false, err
+	}
+	sc, err := scanACME(src, blk)
+	if err != nil {
+		return src, false, err
+	}
+	switch {
+	case sc.count == 0:
+		return src, false, ErrNoACME
+	case sc.count > 1:
+		return src, false, errors.New("mehrere acme_server im Site-Block – bitte im Editor anpassen")
+	case sc.badFmt:
+		return src, false, errors.New("acme_server-Block ungewöhnlich formatiert – bitte im Editor anpassen")
+	}
+	cur := sc.spec()
+	if cur.Custom {
+		return src, false, errors.New("der ACME-Server nutzt eigene CRL-/OCSP-Adressen – bitte im Editor anpassen")
+	}
+	for _, o := range sc.opts {
+		if revOptionNames[o.toks[0]] && o.nested {
+			return src, false, errors.New("acme_server-Block ungewöhnlich formatiert – bitte im Editor anpassen")
+		}
+	}
+	want.CA, want.Lifetime, want.SignWithRoot = cur.CA, cur.Lifetime, cur.SignWithRoot
+	lines := strings.Split(src, "\n")
+	ind := lines[sc.line-1][:len(lines[sc.line-1])-len(strings.TrimLeft(lines[sc.line-1], " \t"))]
+	add := revLines(want)
+	if sc.name == "acme_server" && len(add) == 0 {
+		return src, false, nil
+	}
+	out := append([]string(nil), lines...)
+	header := strings.Replace(out[sc.line-1], sc.name, "acme_server_extended", 1)
+	if sc.open == 0 {
+		// one line: "acme_server [matcher]"
+		h := strings.TrimRight(header, " \t")
+		if len(add) == 0 {
+			out[sc.line-1] = h
+		} else {
+			repl := []string{h + " {"}
+			for _, l := range add {
+				repl = append(repl, ind+"\t"+l)
+			}
+			repl = append(repl, ind+"}")
+			out = append(out[:sc.line-1], append(repl, out[sc.line:]...)...)
+		}
+	} else {
+		// drop the old revocation lines, add the new ones before "}"
+		drop := map[int]bool{}
+		for _, o := range sc.opts {
+			if revOptionNames[o.toks[0]] {
+				drop[o.line] = true
+			}
+		}
+		var res []string
+		for i, l := range out {
+			n := i + 1
+			switch {
+			case n == sc.line:
+				res = append(res, header)
+			case drop[n]:
+			case n == sc.close:
+				for _, a := range add {
+					res = append(res, ind+"\t"+a)
+				}
+				res = append(res, l)
+			default:
+				res = append(res, l)
+			}
+		}
+		out = res
+		// "acme_server_extended {}" with nothing left becomes one line
+		if len(add) == 0 {
+			start := sc.line - 1
+			end := start + 1
+			empty := true
+			for ; end < len(out) && strings.TrimSpace(out[end]) != "}"; end++ {
+				if t := strings.TrimSpace(out[end]); t != "" && !strings.HasPrefix(t, "#") {
+					empty = false
+					break
+				}
+			}
+			if empty && end < len(out) {
+				h := strings.TrimSpace(strings.TrimSuffix(strings.TrimRight(out[start], " \t"), "{"))
+				out = append(append(out[:start:start], ind+h), out[end+1:]...)
+			}
+		}
+	}
+	res := strings.Join(out, "\n")
+	return res, res != src, nil
 }

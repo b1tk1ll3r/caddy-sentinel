@@ -34,6 +34,7 @@ type Revocation struct {
 	Names     []string `json:"names,omitempty"`
 	By        string   `json:"by,omitempty"`
 	Note      string   `json:"note,omitempty"`
+	Source    string   `json:"source,omitempty"` // "acme": revoked by an ACME client
 }
 
 // RevIssuer mirrors pkirev.IssuerInfo.
@@ -157,6 +158,7 @@ type pkiRevView struct {
 	CA           string                   `json:"ca"`
 	Revocation   *RevocationInfo          `json:"revocation"`
 	Sites        []caddyx.PKISite         `json:"sites"`
+	ACME         []caddyx.PKIACME         `json:"acme"`
 	Distribution []caddyx.PKIDistribution `json:"distribution"`
 	Default      bool                     `json:"default_internal,omitempty"`
 	Editable     bool                     `json:"editable"`
@@ -175,7 +177,7 @@ func (s *Server) handlePKIRevocation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	v := pkiRevView{CA: a.ID, Revocation: a.Revocation, Sites: []caddyx.PKISite{}, Distribution: []caddyx.PKIDistribution{}, Suggest: []string{}, Hints: []string{}}
+	v := pkiRevView{CA: a.ID, Revocation: a.Revocation, Sites: []caddyx.PKISite{}, ACME: []caddyx.PKIACME{}, Distribution: []caddyx.PKIDistribution{}, Suggest: []string{}, Hints: []string{}}
 	if info, err := t.Info(r.Context()); err == nil {
 		v.Editable = info.Editable()
 	}
@@ -192,13 +194,33 @@ func (s *Server) handlePKIRevocation(w http.ResponseWriter, r *http.Request) {
 				v.Sites = append(v.Sites, st)
 			}
 		}
+		for _, ac := range pc.ACME {
+			ca := ac.Spec.CA
+			if ca == "" {
+				ca = "local"
+			}
+			if ca == a.ID {
+				v.ACME = append(v.ACME, ac)
+			}
+		}
 		v.Distribution, v.Default = pc.Distribution, pc.DefaultInternal
-		v.Hints = pkiHints(pc, a.ID)
+		if h := pkiHints(pc, a.ID); h != nil {
+			v.Hints = h
+		}
 		seen := map[string]bool{}
+		specs := make([]caddyx.IssuerSpec, 0, len(pc.Sites)+len(pc.ACME))
 		for _, st := range pc.Sites {
-			if st.Spec.PKIURL != "" && !seen[st.Spec.PKIURL] {
-				seen[st.Spec.PKIURL] = true
-				v.Suggest = append(v.Suggest, st.Spec.PKIURL)
+			specs = append(specs, st.Spec)
+		}
+		for _, ac := range pc.ACME {
+			specs = append(specs, ac.Spec)
+		}
+		for _, sp := range specs {
+			for _, u := range []string{sp.PKIURL, sp.OCSPURL} {
+				if u != "" && !seen[u] {
+					seen[u] = true
+					v.Suggest = append(v.Suggest, u)
+				}
 			}
 		}
 		for _, d := range pc.Distribution {
@@ -230,23 +252,43 @@ func pkiHints(pc caddyx.PKIConfig, ca string) []string {
 			served["*"] = true
 		}
 	}
+	type user struct {
+		label string
+		spec  caddyx.IssuerSpec
+	}
+	var users []user
 	for _, st := range pc.Sites {
-		c := st.Spec.CA
+		users = append(users, user{strings.Join(st.Hosts, ", "), st.Spec})
+	}
+	for _, ac := range pc.ACME {
+		l := "ACME-Server"
+		if len(ac.Hosts) > 0 {
+			l += " " + strings.Join(ac.Hosts, ", ")
+		}
+		users = append(users, user{l, ac.Spec})
+	}
+	for _, us := range users {
+		c := us.spec.CA
 		if c == "" {
 			c = "local"
 		}
-		if c != ca || st.Spec.PKIURL == "" || st.Spec.Custom {
+		if c != ca || us.spec.Custom {
 			continue
 		}
-		u, err := url.Parse(st.Spec.PKIURL)
-		if err != nil {
-			continue
-		}
-		if !served[strings.ToLower(u.Hostname())] && !served["*"] {
-			out = append(out, fmt.Sprintf("%s: Die Zertifikate verweisen auf %s, aber keine Site dieser Instanz liefert dort die Sperrinformationen aus (sentinel_pki fehlt).", strings.Join(st.Hosts, ", "), st.Spec.PKIURL))
-		}
-		if u.Scheme == "https" {
-			out = append(out, fmt.Sprintf("%s: Der Verteilpunkt %s nutzt HTTPS. Üblich ist HTTP – Clients rufen Sperrlisten ab, bevor sie einer TLS-Verbindung vertrauen.", strings.Join(st.Hosts, ", "), st.Spec.PKIURL))
+		for _, raw := range []string{us.spec.PKIURL, us.spec.OCSPURL} {
+			if raw == "" {
+				continue
+			}
+			u, err := url.Parse(raw)
+			if err != nil {
+				continue
+			}
+			if !served[strings.ToLower(u.Hostname())] && !served["*"] {
+				out = append(out, fmt.Sprintf("%s: Die Zertifikate verweisen auf %s, aber keine Site dieser Instanz liefert dort die Sperrinformationen aus (sentinel_pki fehlt).", us.label, raw))
+			}
+			if u.Scheme == "https" {
+				out = append(out, fmt.Sprintf("%s: Der Verteilpunkt %s nutzt HTTPS. Üblich ist HTTP – Clients rufen Sperrlisten ab, bevor sie einer TLS-Verbindung vertrauen.", us.label, raw))
+			}
 		}
 	}
 	return out
@@ -401,9 +443,11 @@ func colonSerial(hexs string) string {
 // optionally adds the distribution site.
 func (s *Server) handlePKISite(w http.ResponseWriter, r *http.Request) {
 	var req struct {
+		Kind      string `json:"kind"` // site (tls internal) | acme (acme_server)
 		Host      string `json:"host"`
 		Mode      string `json:"mode"`
 		PKIURL    string `json:"pki_url"`
+		OCSPURL   string `json:"ocsp_url"`
 		CAIssuers bool   `json:"ca_issuers"`
 		AddSite   bool   `json:"add_site"`
 		Implicit  bool   `json:"implicit"`
@@ -453,12 +497,19 @@ func (s *Server) handlePKISite(w http.ResponseWriter, r *http.Request) {
 		files = append(files, f)
 	}
 	sort.Strings(files)
-	spec := caddyx.IssuerSpec{Mode: req.Mode, PKIURL: req.PKIURL, CAIssuers: req.CAIssuers}
+	spec := caddyx.IssuerSpec{Mode: req.Mode, PKIURL: strings.TrimSpace(req.PKIURL), OCSPURL: strings.TrimSpace(req.OCSPURL), CAIssuers: req.CAIssuers}
 	changes := map[string]string{}
 	var file string
 	for _, f := range files {
-		out, ch, err := caddyx.SetSiteIssuer(snap[f], req.Host, spec, req.Implicit)
-		if errors.Is(err, caddyx.ErrSiteNotFound) {
+		var out string
+		var ch bool
+		var err error
+		if req.Kind == "acme" {
+			out, ch, err = caddyx.SetACMEServer(snap[f], req.Host, spec)
+		} else {
+			out, ch, err = caddyx.SetSiteIssuer(snap[f], req.Host, spec, req.Implicit)
+		}
+		if errors.Is(err, caddyx.ErrSiteNotFound) || (req.Kind == "acme" && errors.Is(err, caddyx.ErrNoACME)) {
 			continue
 		}
 		if err != nil {
@@ -475,61 +526,21 @@ func (s *Server) handlePKISite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "Kein Site-Block für "+req.Host+" gefunden (Site über ein Snippet oder JSON definiert?) – bitte im Editor anpassen")
 		return
 	}
-	needsSite := req.AddSite && req.PKIURL != "" && req.Mode != caddyx.RevModeStandard
-	if needsSite {
-		// the running configuration may serve the address already (site in
-		// an imported file); otherwise look at the files we change
-		exists := false
-		if u, err := caddyx.CheckPKIURL(req.PKIURL); err == nil {
-			cctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-			if raw, err := t.Admin().Config(cctx); err == nil {
-				for _, d := range caddyx.PKIAudit(raw).Distribution {
-					for _, h := range d.Hosts {
-						if strings.EqualFold(h, u.Hostname()) && d.HTTPS == (u.Scheme == "https") {
-							exists = true
-						}
-					}
+	if req.AddSite && req.Mode != caddyx.RevModeStandard {
+		// the addresses that actually end up in the certificates
+		var urls []string
+		if sp, err := readBackSpec(req.Kind, changes[file], snap[file], req.Host, req.Implicit); err == nil {
+			for _, u := range []string{sp.PKIURL, sp.OCSPURL} {
+				if u != "" {
+					urls = append(urls, u)
 				}
 			}
-			cancel()
 		}
-		cand := []string{file}
-		if info.MainRel != "" && info.MainRel != file {
-			cand = append(cand, info.MainRel)
-		}
-		for _, f := range cand {
-			if exists {
-				break
-			}
-			src, ok := snap[f]
-			if c, ok2 := changes[f]; ok2 {
-				src, ok = c, true
-			}
-			if !ok {
-				continue
-			}
-			_, ch, err := caddyx.AddPKISite(src, req.PKIURL)
-			if err != nil {
-				writeErr(w, 400, f+": "+err.Error())
-				return
-			}
-			exists = !ch
-		}
-		if !exists {
-			main := info.MainRel
-			if main == "" {
-				main = file
-			}
-			src := snap[main]
-			if c, ok := changes[main]; ok {
-				src = c
-			}
-			out, _, err := caddyx.AddPKISite(src, req.PKIURL)
-			if err != nil {
+		for _, pu := range urls {
+			if err := s.ensurePKISite(r.Context(), t, info, snap, changes, file, pu); err != nil {
 				writeErr(w, 400, err.Error())
 				return
 			}
-			changes[main] = out
 		}
 	}
 	old := map[string]string{}
@@ -564,9 +575,12 @@ func (s *Server) handlePKISite(w http.ResponseWriter, r *http.Request) {
 			base[f] = nil
 		}
 	}
-	label := map[string]string{caddyx.RevModeStandard: "Standard (tls internal)", caddyx.RevModeNoRevAvail: "keine Sperrinformation (RFC 9608)",
+	label := map[string]string{caddyx.RevModeStandard: "keine Sperrangaben", caddyx.RevModeNoRevAvail: "keine Sperrinformation (RFC 9608)",
 		caddyx.RevModeCRL: "Sperrliste (CRL)", caddyx.RevModeOCSP: "OCSP", caddyx.RevModeCRLOCSP: "Sperrliste und OCSP"}[req.Mode]
 	note := "Sperrinformation " + req.Host + ": " + label
+	if req.Kind == "acme" {
+		note = "Sperrinformation ACME-Server " + req.Host + ": " + label
+	}
 	w.Header().Set(auditOutcomeHeader, note)
 	res, err := s.e.Apply(r.Context(), inst, ApplyRequest{Files: changes, Base: base, Note: note}, userFrom(r).Username)
 	var ce *ConflictError
@@ -595,6 +609,13 @@ func (e *Engine) pkiRevWarnings(cfg []byte, inst, label string) []Warning {
 		}
 		cas[c] = true
 	}
+	for _, ac := range pc.ACME {
+		c := ac.Spec.CA
+		if c == "" {
+			c = "local"
+		}
+		cas[c] = true
+	}
 	ids := make([]string, 0, len(cas))
 	for c := range cas {
 		ids = append(ids, c)
@@ -608,6 +629,73 @@ func (e *Engine) pkiRevWarnings(cfg []byte, inst, label string) []Warning {
 		}
 	}
 	return out
+}
+
+// readBackSpec reads the revocation settings from the changed (or
+// unchanged) file.
+func readBackSpec(kind, changed, orig, host string, implicit bool) (caddyx.IssuerSpec, error) {
+	src := changed
+	if src == "" {
+		src = orig
+	}
+	if kind == "acme" {
+		return caddyx.ACMEServerSpec(src, host)
+	}
+	return caddyx.SiteIssuer(src, host, implicit)
+}
+
+// ensurePKISite adds a site with sentinel_pki for the address, unless the
+// running configuration or one of the files serves it already.
+func (s *Server) ensurePKISite(ctx context.Context, t CaddyTarget, info *TargetInfo, snap, changes map[string]string, file, pkiURL string) error {
+	u, err := caddyx.CheckPKIURL(pkiURL)
+	if err != nil {
+		return err
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if raw, err := t.Admin().Config(cctx); err == nil {
+		for _, d := range caddyx.PKIAudit(raw).Distribution {
+			for _, h := range d.Hosts {
+				if strings.EqualFold(h, u.Hostname()) && d.HTTPS == (u.Scheme == "https") {
+					return nil
+				}
+			}
+		}
+	}
+	cand := []string{file}
+	if info.MainRel != "" && info.MainRel != file {
+		cand = append(cand, info.MainRel)
+	}
+	for _, f := range cand {
+		src, ok := snap[f]
+		if c, ok2 := changes[f]; ok2 {
+			src, ok = c, true
+		}
+		if !ok {
+			continue
+		}
+		_, ch, err := caddyx.AddPKISite(src, pkiURL)
+		if err != nil {
+			return fmt.Errorf("%s: %v", f, err)
+		}
+		if !ch {
+			return nil
+		}
+	}
+	main := info.MainRel
+	if main == "" {
+		main = file
+	}
+	src := snap[main]
+	if c, ok := changes[main]; ok {
+		src = c
+	}
+	out, _, err := caddyx.AddPKISite(src, pkiURL)
+	if err != nil {
+		return err
+	}
+	changes[main] = out
+	return nil
 }
 
 func init() {

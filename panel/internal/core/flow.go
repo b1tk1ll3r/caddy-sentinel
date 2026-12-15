@@ -417,7 +417,7 @@ func (f *flattener) walk(handlers []json.RawMessage, conds []string, mw []FlowHa
 		case "sentinel":
 			sentinel = true
 			_ = json.Unmarshal(h["policy"], &policy)
-		case "reverse_proxy", "file_server", "static_response", "acme_server", "error", "php_fastcgi":
+		case "reverse_proxy", "file_server", "static_response", "acme_server", "acme_server_extended", "error", "php_fastcgi":
 			ep := f.endpoint(kind, h)
 			f.n++
 			ep.ID = fmt.Sprintf("%s-e%d", f.site.ID, f.n)
@@ -518,7 +518,7 @@ func (f *flattener) endpoint(kind string, h map[string]json.RawMessage) *FlowEnd
 			}
 			ep.Detail = b
 		}
-	case "acme_server":
+	case "acme_server", "acme_server_extended":
 		var a struct {
 			CA string `json:"ca"`
 		}

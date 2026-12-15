@@ -36,6 +36,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2/modules/caddypki"
 	"github.com/caddyserver/certmagic"
+	"github.com/smallstep/nosql"
 )
 
 // Revocation reasons (RFC 5280, 5.3.1).
@@ -69,6 +70,7 @@ type Revocation struct {
 	Names     []string `json:"names,omitempty"`
 	By        string   `json:"by,omitempty"`
 	Note      string   `json:"note,omitempty"`
+	Source    string   `json:"source,omitempty"` // "acme": revoked by an ACME client
 }
 
 // Issued is one certificate issued by internal_extended.
@@ -121,6 +123,12 @@ type caState struct {
 	keyHashes map[string]string // hash alg + issuer key hash -> SKI
 	listedAt  time.Time
 
+	// revocations made by ACME clients (database of acme_server_extended)
+	acmeSrc  nosql.DB
+	acmeRevs []Revocation
+	acmeAt   time.Time
+	acmeSig  string
+
 	crls         map[string]*crlEntry
 	lastNumber   *big.Int
 	crlValidity  time.Duration // as configured at the sentinel_pki handler
@@ -160,8 +168,14 @@ func stateFor(id string, storage certmagic.Storage, ca *caddypki.CA) *caState {
 	}
 	s.mu.Lock()
 	if storage != nil && s.storage != storage {
+		// another storage is another CA as far as revocations go
 		s.storage = storage
+		s.revs, s.revsSeen, s.revsMod = nil, false, time.Time{}
 		s.revsAt, s.issuedAt, s.listedAt = time.Time{}, time.Time{}, time.Time{}
+		s.issued, s.signers, s.archived = map[string]Issued{}, map[string]*signer{}, map[string]bool{}
+		s.acmeRevs, s.acmeSig, s.acmeAt = nil, "", time.Time{}
+		s.crls, s.ocsps = map[string]*crlEntry{}, map[string]*ocspEntry{}
+		s.gen++
 	}
 	if ca != nil && s.ca != ca {
 		s.ca = ca
@@ -249,6 +263,7 @@ func (s *caState) loadRevs(ctx context.Context, force bool) error {
 	if s.storage == nil {
 		return errors.New("kein Speicher")
 	}
+	s.loadACMERevs(ctx, force)
 	if !force && s.revsSeen && time.Since(s.revsAt) < reloadEvery {
 		return nil
 	}
@@ -358,6 +373,11 @@ func (s *caState) Revoke(ctx context.Context, r Revocation) (Revocation, error) 
 		if r.Issuer == "" || !ValidSKI(r.Issuer) {
 			return errors.New("Aussteller (Schlüsselkennung des Intermediates) unbekannt – Seriennummer stammt nicht von diesem Issuer")
 		}
+		for _, x := range s.acmeRevs {
+			if x.Serial == r.Serial && x.Issuer == r.Issuer {
+				return ErrAlreadyRevoked
+			}
+		}
 		for i, x := range s.revs {
 			if x.Serial == r.Serial && x.Issuer == r.Issuer {
 				if x.Reason == ReasonCertificateHold && r.Reason != ReasonCertificateHold {
@@ -428,7 +448,7 @@ func (s *caState) Unrevoke(ctx context.Context, serial, issuer string) error {
 }
 
 func (s *caState) revocationFor(issuer, serial string) (Revocation, bool) {
-	for _, x := range s.revs {
+	for _, x := range s.allRevs() {
 		if x.Serial == serial && x.Issuer == issuer {
 			return x, true
 		}
@@ -655,3 +675,108 @@ func certPEM(c *x509.Certificate) []byte {
 }
 
 func equalBytes(a, b []byte) bool { return bytes.Equal(a, b) }
+
+// ---------------------------------------------------------------- ACME revocations
+
+// setACMESource: the database of an acme_server_extended for this CA.
+func (s *caState) setACMESource(d nosql.DB) {
+	s.mu.Lock()
+	s.acmeSrc, s.acmeAt = d, time.Time{}
+	s.mu.Unlock()
+}
+
+func (s *caState) dropACMESource(d nosql.DB) {
+	s.mu.Lock()
+	if s.acmeSrc == d {
+		s.acmeSrc = nil
+	}
+	s.mu.Unlock()
+}
+
+var (
+	acmeRevokedTable = []byte("revoked_x509_certs")
+	acmeCertsTable   = []byte("x509_certs")
+)
+
+// acmeRevoked is db.RevokedCertificateInfo of smallstep.
+type acmeRevoked struct {
+	Serial     string
+	ReasonCode int
+	Reason     string
+	RevokedAt  time.Time
+	ExpiresAt  time.Time
+}
+
+// loadACMERevs reads revocations made through ACME. Caller holds s.mu.
+// Errors keep the previous list (the database may be closing).
+func (s *caState) loadACMERevs(ctx context.Context, force bool) {
+	if s.acmeSrc == nil {
+		if len(s.acmeRevs) > 0 {
+			// keep them: the handler may come back with the next config
+			return
+		}
+		return
+	}
+	if !force && !s.acmeAt.IsZero() && time.Since(s.acmeAt) < reloadEvery {
+		return
+	}
+	s.acmeAt = time.Now()
+	entries, err := s.acmeSrc.List(acmeRevokedTable)
+	if err != nil {
+		return
+	}
+	_ = s.loadIssued(ctx, false)
+	out := make([]Revocation, 0, len(entries))
+	var sig strings.Builder
+	for _, e := range entries {
+		var ri acmeRevoked
+		if json.Unmarshal(e.Value, &ri) != nil {
+			continue
+		}
+		n, ok := new(big.Int).SetString(ri.Serial, 10)
+		if !ok {
+			continue
+		}
+		r := Revocation{Serial: serialString(n), Reason: ri.ReasonCode, RevokedAt: ri.RevokedAt.Unix(), By: "ACME", Note: ri.Reason, Source: "acme"}
+		if !ri.ExpiresAt.IsZero() {
+			r.NotAfter = ri.ExpiresAt.Unix()
+		}
+		if is, ok := s.issued[r.Serial]; ok {
+			r.Issuer, r.Names = is.Issuer, is.Names
+		} else if der, err := s.acmeSrc.Get(acmeCertsTable, []byte(ri.Serial)); err == nil {
+			if c, err := x509.ParseCertificate(der); err == nil {
+				r.Issuer, r.Names, r.NotAfter = hex.EncodeToString(c.AuthorityKeyId), leafNamesOf(c), c.NotAfter.Unix()
+			}
+		}
+		if r.Issuer == "" || !ValidReason(r.Reason) {
+			continue
+		}
+		out = append(out, r)
+		fmt.Fprintf(&sig, "%s/%s/%d;", r.Issuer, r.Serial, r.Reason)
+	}
+	if sig.String() != s.acmeSig {
+		s.acmeRevs, s.acmeSig = out, sig.String()
+		s.gen++
+		s.crls = map[string]*crlEntry{}
+		s.ocsps = map[string]*ocspEntry{}
+	}
+}
+
+// allRevs: own revocations first, then those made by ACME clients.
+func (s *caState) allRevs() []Revocation {
+	if len(s.acmeRevs) == 0 {
+		return s.revs
+	}
+	seen := make(map[string]bool, len(s.revs))
+	out := make([]Revocation, 0, len(s.revs)+len(s.acmeRevs))
+	for _, r := range s.revs {
+		seen[r.Issuer+"/"+r.Serial] = true
+		out = append(out, r)
+	}
+	for _, r := range s.acmeRevs {
+		if !seen[r.Issuer+"/"+r.Serial] {
+			out = append(out, r)
+		}
+	}
+	return out
+}

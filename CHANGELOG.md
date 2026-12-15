@@ -2,6 +2,23 @@
 
 Format: je Version ein Abschnitt `## vX.Y.Z`; der Release-Workflow übernimmt ihn als Release-Notizen.
 
+## v1.9.0
+
+Sperrangaben auch für Zertifikate per ACME. Handbuch Kapitel 8.8.2.
+
+### Neu
+
+- **`acme_server_extended`** im Caddy-Build:
+  - Er ist Caddys ACME-Server mit denselben Optionen und derselben Datenbank, ACME-Konten bleiben. Dazu kommen die Sperroptionen von `internal_extended`: `no_rev_avail`, `pki_url`, `crl`, `ocsp`, `ca_issuers` und eigene Adressen.
+  - Die Erweiterungen setzt er in jedes ACME-Zertifikat passend zum gerade signierenden Intermediate.
+  - Er vermerkt ausgestellte Zertifikate für den OCSP-Responder.
+  - Sperren ACME-Clients selbst (`revoke-cert`), erscheint das sofort in Sperrliste, OCSP und Panel.
+  - Die Datenbank öffnet er erst mit der ersten Anfrage. Der Wechsel von `acme_server` gelingt deshalb per Reload.
+- **Panel:** Tabelle „ACME-Server dieser CA“ mit Sperrangaben und Adressen sowie „Ändern“ mit Vorschau. Aus `acme_server` wird dabei `acme_server_extended`, alle Optionen bleiben.
+- **Eigene Adresse für OCSP:** Neben der Adresse für Sperrlisten kann OCSP einen eigenen Host-Namen haben, für Sites und ACME-Server (z. B. `http://cdp.firma.lan` und `http://ocsp.firma.lan`). Sentinel legt beide Verteilpunkt-Sites an.
+- **Release-Signatur unter Windows einrichten:** `scripts/setup-release-signing.ps1` erzeugt den Schlüssel, hinterlegt das Secret und trägt den öffentlichen Schlüssel ein. Die Release-Action entfernt CR aus dem Secret. Mit `.gitattributes` bleiben Shell-Skripte auch beim Checkout unter Windows bei LF.
+- **Eigene Adressen wieder bearbeitbar:** Adressen in der Form `…/crl/{ca}/{ski}.crl`, `…/ocsp/{ca}` und `…/ca/{ca}/{ski}.crt` stellt das Panel weiter um, statt sie nur dem Editor zu überlassen.
+
 ## v1.8.0
 
 Sperrinformationen für die interne CA: RFC 9608, Sperrliste (CRL) und OCSP. Handbuch Kapitel 8.8.1.

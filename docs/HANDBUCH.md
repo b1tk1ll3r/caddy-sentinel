@@ -97,6 +97,7 @@ in der [README](../README.md).
   - [8.7 Zertifikate](#87-zertifikate)
   - [8.8 Interne CA](#88-interne-ca)
     - [8.8.1 Sperrinformationen: RFC 9608, CRL und OCSP](#881-sperrinformationen-rfc-9608-crl-und-ocsp)
+    - [8.8.2 Sperrangaben für Zertifikate per ACME (`acme_server_extended`)](#882-sperrangaben-für-zertifikate-per-acme-acme_server_extended)
   - [8.9 TLS & Verschlüsselung (Post-Quanten, ML-KEM)](#89-tls--verschlüsselung-post-quanten-ml-kem)
 - [9. Mehrere Caddy-Server](#9-mehrere-caddy-server)
   - [9.1 Grundprinzip](#91-grundprinzip)
@@ -3235,7 +3236,61 @@ http://pki.firma.lan {
 }
 ```
 
-Wer die Sperrinformationen woanders bereitstellt, gibt eigene Adressen an: `crl_distribution_point`, `ocsp_server` und `issuing_certificate_url`. In diesen Adressen werden `{ca}` und `{ski}` ersetzt. Solche Sites stellt das Panel nicht um, sie bleiben Sache des Editors.
+Wer die Sperrinformationen woanders bereitstellt oder eigene Host-Namen nutzt, gibt eigene Adressen an: `crl_distribution_point`, `ocsp_server` und `issuing_certificate_url`. In diesen Adressen werden `{ca}` und `{ski}` ersetzt. Adressen in der Form, die auch das Panel schreibt, kann das Panel weiter umstellen:
+
+- `<Adresse>/crl/{ca}/{ski}.crl`
+- `<Adresse>/ocsp/{ca}`
+- `<Adresse>/ca/{ca}/{ski}.crt`
+
+Andere Formen bleiben Sache des Editors.
+
+**Eigene Adressen für Sperrliste und OCSP.** Im Dialog „Ändern“ kannst du „OCSP unter eigener Adresse“ einschalten, z. B. `http://ocsp.firma.lan` neben `http://cdp.firma.lan` für die Sperrlisten. Sentinel schreibt dann `pki_url http://cdp.firma.lan`, `crl` und `ocsp_server http://ocsp.firma.lan/ocsp/{ca}` und legt für beide Namen eine Verteilpunkt-Site an.
+
+#### 8.8.2 Sperrangaben für Zertifikate per ACME (`acme_server_extended`)
+
+Caddys `acme_server` kennt keine Sperrangaben. Der Caddy-Build von Sentinel bringt deshalb `acme_server_extended` mit. Er versteht dieselben Optionen und nutzt dieselbe Datenbank (`acme_server/<ca>/db`). ACME-Konten, Bestellungen und bereits ausgestellte Zertifikate bleiben also erhalten. Dazu kommen die Optionen aus 8.8.1: `no_rev_avail`, `pki_url`, `crl`, `ocsp`, `ca_issuers` und die eigenen Adressen.
+
+```caddyfile
+ca.firma.lan {
+	tls internal
+	acme_server_extended {
+		lifetime 72h
+		allow {
+			domains *.firma.lan
+		}
+		pki_url     http://cdp.firma.lan          # Sperrlisten und Ausstellerzertifikat
+		crl
+		ocsp_server http://ocsp.firma.lan/ocsp/{ca}
+		ca_issuers
+	}
+}
+
+http://cdp.firma.lan {
+	sentinel_pki
+}
+
+http://ocsp.firma.lan {
+	sentinel_pki
+}
+```
+
+**Im Panel:**
+
+1. Öffne *Interne CA*, Abschnitt „Sperrinformationen“.
+2. Klicke in der Tabelle „ACME-Server dieser CA“ beim ACME-Server auf „Ändern“.
+3. Wähle die Sperrangaben, z. B. „CRL + OCSP“, und trag die Adressen ein.
+4. Prüfe die Änderung mit „Vorschau“ und klicke auf „Übernehmen“.
+
+Aus `acme_server` wird dabei `acme_server_extended`, alle übrigen Optionen bleiben. Ein Zurück zu `acme_server` schreibt das Panel nicht. „Keine Angabe“ lässt `acme_server_extended` ohne Sperroptionen stehen, und das verhält sich wie `acme_server`. Der Grund: Caddys `acme_server` öffnet die Datenbank beim Laden der Konfiguration, solange der alte Handler sie noch hält. Ein Reload in diese Richtung würde deshalb scheitern. `acme_server_extended` öffnet sie erst mit der ersten ACME-Anfrage, darum klappt die Umstellung im laufenden Betrieb.
+
+**Was sich ändert:**
+
+- **Neue Zertifikate:** Neu ausgestellte Zertifikate tragen die gewählten Angaben. Bereits ausgestellte behalten ihre bis zur Erneuerung, ACME-Clients erneuern ohnehin regelmäßig.
+- **OCSP:** Der Responder kennt jedes über `acme_server_extended` ausgestellte Zertifikat und antwortet dafür mit „gültig“. Für Seriennummern, die er nicht kennt, antwortet er mit „unbekannt“.
+- **Sperren durch ACME-Clients:** Sperrt ein Client sein Zertifikat selbst (`revoke-cert`, z. B. `certbot revoke`), steht es sofort in der Sperrliste und in den OCSP-Antworten. Im Panel erscheint es unter „Gesperrte Zertifikate“ mit „ACME-Client“.
+- **Sperren im Panel:** ACME-Zertifikate lassen sich wie in 8.8.1 über „Sperren …“ in den Details sperren.
+
+Der Rest aus 8.8.1 gilt genauso: Rotation der Intermediates, HTTP statt HTTPS, Prüfen mit OpenSSL.
 
 Der Verteilpunkt liefert diese Pfade aus:
 
@@ -3259,7 +3314,7 @@ openssl ocsp -issuer inter.pem -cert leaf.pem -url http://pki.firma.lan/ocsp/loc
 
 **Grenzen:**
 
-- Zertifikate, die Clients über `acme_server` beziehen, enthalten keine Sperrangaben. Ihre Sperrung läuft über ACME (Spalte „Quelle“). In Sentinel vermerkte Sperren erscheinen trotzdem in der Sperrliste ihres Ausstellers.
+- Zertifikate von Caddys eigenem `acme_server` enthalten keine Sperrangaben. Dafür gibt es `acme_server_extended` (8.8.2).
 - Intermediates selbst lassen sich nicht sperren: Für eine Sperrliste der Root bräuchte der Root-Schlüssel einen eigenen, abgesicherten Betrieb. Gegen ein kompromittiertes Intermediate hilft, es zu erneuern und die Root neu zu verteilen.
 - Sites, die ihr Zertifikat nur über die globale Option `local_certs` beziehen, brauchen für Sperrangaben einen eigenen tls-Block.
 - Wer welchen Teil der PKI verantwortet und wie lange Zertifikate gelten, gehört in ein PKI-Konzept. Das Sperr-Modul allein weist keine normgerechte PKI nach.

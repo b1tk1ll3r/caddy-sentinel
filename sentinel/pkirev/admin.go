@@ -130,7 +130,7 @@ func (a *adminAPI) serve(w http.ResponseWriter, r *http.Request) error {
 			return apiErr(http.StatusInternalServerError, err)
 		}
 		_ = s.loadIssued(ctx, false)
-		st := Status{Version: APIVersion, CA: s.id, Revocations: append([]Revocation{}, s.revs...), Issuers: []*IssuerInfo{},
+		st := Status{Version: APIVersion, CA: s.id, Revocations: append([]Revocation{}, s.allRevs()...), Issuers: []*IssuerInfo{},
 			Issued: len(s.issued), IssuedByExt: map[string]int{}, Stats: s.stats,
 			Handler: s.crlValidity != 0 || s.ocspValidity != 0 || s.stats.CRLRequests > 0 || s.stats.OCSPRequests > 0}
 		now := time.Now().Unix()

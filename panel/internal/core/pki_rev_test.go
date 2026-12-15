@@ -53,7 +53,7 @@ func writePEM(t *testing.T, p string, certs ...*x509.Certificate) {
 	}
 }
 
-const pkiRevCaddyfile = "wiki.lan {\n\ttls internal\n\trespond ok\n}\n"
+const pkiRevCaddyfile = "wiki.lan {\n\ttls internal\n\trespond ok\n}\nca.lan {\n\ttls internal\n\tacme_server {\n\t\tlifetime 7d\n\t}\n}\n"
 
 func newPKIRevPanel(t *testing.T, f *fakePKI) (*testPanel, *x509.Certificate, *x509.Certificate) {
 	t.Helper()
@@ -199,6 +199,23 @@ func TestPKIRevocationPanel(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(p.dir, "Caddyfile")); string(b) != pkiRevCaddyfile {
 		t.Fatal("preview changed the file")
+	}
+	// the ACME server with CDP and OCSP on their own host names
+	c, body = p.do(admin, "POST", "/api/pki/site", `{"kind":"acme","host":"ca.lan","mode":"crl+ocsp","pki_url":"http://cdp.firma.lan","ocsp_url":"http://ocsp.firma.lan","ca_issuers":true,"add_site":true}`)
+	if c != 200 {
+		t.Fatalf("acme preview %d %s", c, body)
+	}
+	sr.Files = nil
+	_ = json.Unmarshal([]byte(body), &sr)
+	all = ""
+	for _, v := range sr.Files {
+		all += v
+	}
+	for _, want := range []string{"acme_server_extended {\n\t\tlifetime 7d\n\t\tpki_url http://cdp.firma.lan\n\t\tcrl\n\t\tocsp_server http://ocsp.firma.lan/ocsp/{ca}\n\t\tca_issuers\n\t}",
+		"http://cdp.firma.lan {\n\tsentinel_pki\n}", "http://ocsp.firma.lan {\n\tsentinel_pki\n}"} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("acme preview lacks %q:\n%s", want, all)
+		}
 	}
 	if c, _ := p.do(viewer, "POST", "/api/pki/site", `{"host":"wiki.lan","mode":"norevavail"}`); c != 403 {
 		t.Fatalf("viewer changes site: %d", c)
