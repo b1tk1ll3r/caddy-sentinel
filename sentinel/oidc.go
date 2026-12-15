@@ -95,7 +95,12 @@ func (h *Handler) serveOIDC(w http.ResponseWriter, r *http.Request, info *reqInf
 		return jsonErr(http.StatusMethodNotAllowed, "invalid_request", "Methode nicht erlaubt")
 	}
 	o := &protocol.OIDCRequest{Endpoint: ep, Method: method, Query: r.URL.RawQuery, Authorization: r.Header.Get("Authorization")}
-	if method == http.MethodPost {
+	if method == http.MethodPost && ep == "userinfo" && !strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/x-www-form-urlencoded") {
+		// OIDC Core 5.3.1: a POST to userinfo may carry the token only in
+		// the Authorization header – clients send no body, an empty JSON
+		// body or no Content-Type at all. The body holds nothing for us.
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 16<<10))
+	} else if method == http.MethodPost {
 		ct := strings.ToLower(r.Header.Get("Content-Type"))
 		if !strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
 			if machine {

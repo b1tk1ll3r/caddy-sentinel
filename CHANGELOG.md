@@ -2,6 +2,12 @@
 
 Format: je Version ein Abschnitt `## vX.Y.Z`; der Release-Workflow übernimmt ihn als Release-Notizen.
 
+## v1.9.5
+
+### Behoben
+
+- **OpenID Provider – HTTP 400 an `/.sentinel/oidc/userinfo`:** Anwendungen, die Userinfo per POST mit dem Token im `Authorization`-Header abfragen, bekamen 400 („Content-Type application/x-www-form-urlencoded erwartet“). Betroffen waren Anfragen ohne Formular-Body, etwa ohne Content-Type oder mit `application/json`. OpenID Connect Core 5.3.1 erlaubt diese Form ausdrücklich, Sentinel nimmt sie jetzt an. Token- und Revoke-Endpunkt verlangen weiterhin das Formularformat, wie es der Standard vorschreibt.
+
 ## v1.9.4
 
 ### Behoben
