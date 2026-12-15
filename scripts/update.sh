@@ -853,7 +853,11 @@ if [ "$HAS_CADDY" = 1 ] && [ -x "$SRC/caddy" ] && [ "$VALIDATE" = 1 ] && [ -f "$
 	chmod 0755 "$TMP"
 	install -d -m 0755 "$TMP/validate"
 	install -m 0755 "$SRC/caddy" "$TMP/validate/caddy"
-	if ! (cd /etc/caddy && runuser -u caddy -- env HOME=/var/lib/caddy SENTINEL_PANEL="$(panel_url)" "$TMP/validate/caddy" validate --config "$CADDYFILE" --adapter caddyfile >"$TMP/validate.log" 2>&1); then
+	# eigene Daten-/Konfigurationsverzeichnisse: der laufende Caddy hält z. B.
+	# die bbolt-Datenbanken von acme_server gesperrt, und die Prüfung soll
+	# weder dessen Zertifikate noch den Sentinel-Cache anfassen
+	install -d -m 0700 -o caddy -g caddy "$TMP/validate/data" "$TMP/validate/config"
+	if ! (cd /etc/caddy && runuser -u caddy -- env HOME=/var/lib/caddy XDG_DATA_HOME="$TMP/validate/data" XDG_CONFIG_HOME="$TMP/validate/config" SENTINEL_PANEL="$(panel_url)" "$TMP/validate/caddy" validate --config "$CADDYFILE" --adapter caddyfile >"$TMP/validate.log" 2>&1); then
 		cat "$TMP/validate.log" >&2
 		die "Die Konfiguration ist mit der neuen Caddy-Version ungültig – nichts geändert. (--skip-validate überspringt die Prüfung)"
 	fi

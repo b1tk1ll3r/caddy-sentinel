@@ -27,6 +27,7 @@
 #                      Standard: Pflicht, sobald ein Signaturschlüssel hinterlegt ist)
 #   --verify-attestation  Herkunftsnachweis des Archivs mit der GitHub-CLI
 #                      prüfen (gh attestation verify; braucht gh und GH_TOKEN)
+#   --skip-validate    beim Update die Caddyfile nicht vorab prüfen
 #   -y, --yes          keine Rückfragen
 #
 # Umgebung: SENTINEL_REPO (Standard b1tk1ll3r/caddy-sentinel),
@@ -65,6 +66,7 @@ FORCE=0
 MODE_GIVEN=0
 VERIFY_ATT=${SENTINEL_VERIFY_ATTESTATION:-0}
 SKIP_SIG=${SENTINEL_SKIP_SIGNATURE:-0}
+SKIP_VALIDATE=0
 BIN_DIR=/usr/local/bin
 SHARE_DIR=/usr/local/share/caddy-sentinel
 BACKUP_ROOT=/var/backups/caddy-sentinel
@@ -86,6 +88,7 @@ while [ $# -gt 0 ]; do
 	--no-start) START=0 ;;
 	--verify-attestation) VERIFY_ATT=1 ;;
 	--skip-signature) SKIP_SIG=1 ;;
+	--skip-validate) SKIP_VALIDATE=1 ;;
 	-y | --yes) YES=1 ;;
 	-h | --help) usage; exit 0 ;;
 	*) echo "Unbekannte Option: $1" >&2; exit 2 ;;
@@ -682,6 +685,7 @@ if [ -n "$INSTALLED" ] && [ "$REINSTALL" = 0 ]; then
 	[ "$FORCE" = 1 ] && args+=(--force)
 	[ "$VERIFY_ATT" = 1 ] && args+=(--verify-attestation)
 	[ "$SKIP_SIG" = 1 ] && args+=(--skip-signature)
+	[ "$SKIP_VALIDATE" = 1 ] && args+=(--skip-validate)
 	bash "$SRC/update.sh" "${args[@]}"
 	exit $?
 fi
@@ -926,6 +930,7 @@ Caddy Sentinel – Installation und Update
   --no-start         Dienste nicht starten
   --verify-attestation  Herkunftsnachweis des Archivs mit gh prüfen (GH_TOKEN nötig)
   --skip-signature   Signatur der Prüfsummen nicht prüfen (nur in Notfällen)
+  --skip-validate    beim Update die Caddyfile nicht vorab prüfen
   -y, --yes          keine Rückfragen
 
 Ohne Optionen fragt das Skript nach. Ist Caddy Sentinel schon installiert,

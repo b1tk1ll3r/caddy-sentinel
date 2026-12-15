@@ -2,6 +2,13 @@
 
 Format: je Version ein Abschnitt `## vX.Y.Z`; der Release-Workflow übernimmt ihn als Release-Notizen.
 
+## v1.9.1
+
+### Behoben
+
+- **Update mit `acme_server` brach in der Vorabprüfung ab:** „CA database … is already locked“. Die Prüfung mit dem neuen Caddy lief im Datenverzeichnis des laufenden Caddy, und dessen `acme_server`-Datenbank ist gesperrt. Jetzt nutzt sie eigene Verzeichnisse (wie schon die Prüfung im Panel) und lässt auch Zertifikate und den Sentinel-Cache des laufenden Caddy unberührt.
+- **`install.sh --skip-validate`** wird beim Update an `update.sh` weitergereicht.
+
 ## v1.9.0
 
 Sperrangaben auch für Zertifikate per ACME. Handbuch Kapitel 8.8.2.

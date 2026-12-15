@@ -3860,7 +3860,7 @@ sudo caddy-sentinel-update --version v1.3.0
 | `--version vX.Y.Z` | bestimmte Version |
 | `--dir PFAD` | Programme aus einem Verzeichnis statt Download |
 | `--force` | gleiche Version erneut einspielen |
-| `--skip-validate` | Vorabprüfung der Caddyfile überspringen |
+| `--skip-validate` | Vorabprüfung der Caddyfile überspringen (auch beim Update über `install.sh`). Die Prüfung läuft mit eigenen Daten- und Konfigurationsverzeichnissen, berührt also weder Zertifikate noch die gesperrten `acme_server`-Datenbanken des laufenden Caddy |
 | `--rollback` | auf die vorherige Version zurück (siehe 11.6) |
 | `--with-db` | beim Rollback auch die Datenbank zurückspielen |
 | `--keep-config` | beim Rollback Caddyfile und `/etc/default/caddy-sentinel` nicht zurücksetzen |
