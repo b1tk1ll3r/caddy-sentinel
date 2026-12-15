@@ -21,7 +21,8 @@ import (
 type tlsSiteView struct {
 	caddyx.SiteTLS
 	Policy  string           `json:"policy"`
-	HSTS    bool             `json:"hsts"`    // Sentinel policy sends Strict-Transport-Security
+	HSTS    bool             `json:"hsts"`    // Strict-Transport-Security is sent (policy or site)
+	HSTSBy  string           `json:"hsts_by"` // policy | site | ""
 	Total   int64            `json:"total"`   // connections (requests) in the period
 	PQ      int64            `json:"pq"`      // with ML-KEM
 	Classic int64            `json:"classic"` // TLS without ML-KEM
@@ -81,9 +82,12 @@ func (e *Engine) tlsOverview(ctx context.Context, inst string, days int) (*tlsOv
 		host := s.Hosts[0]
 		if host != "*" {
 			v.Policy = e.PolicyForHost(host)
-			if p := e.Policy(v.Policy); p != nil {
-				v.HSTS = p.SecurityHeaders.Enabled && p.SecurityHeaders.HSTS
+			if p := e.Policy(v.Policy); p != nil && p.SecurityHeaders.Enabled && p.SecurityHeaders.HSTS {
+				v.HSTS, v.HSTSBy = true, "policy"
 			}
+		}
+		if !v.HSTS && s.HSTSHeader {
+			v.HSTS, v.HSTSBy = true, "site"
 		}
 		hosts := s.Hosts
 		if host == "*" {
@@ -141,7 +145,7 @@ func tlsAdvice(v tlsSiteView) []string {
 		}
 	}
 	if !v.HSTS && v.Policy != "" {
-		a = append(a, "HSTS fehlt: Browser könnten die erste Verbindung unverschlüsselt aufbauen. In der Policy unter „Header“ einschalten – gilt ein Jahr und für alle Subdomains, die dann ebenfalls HTTPS brauchen.")
+		a = append(a, "HSTS fehlt: Browser könnten die erste Verbindung unverschlüsselt aufbauen. In der Policy unter „Header“ einschalten oder im Site-Formular unter „Optionen“ – gilt ein Jahr und für alle Subdomains, die dann ebenfalls HTTPS brauchen.")
 	}
 	if strings.HasPrefix(v.KeyType, "rsa") {
 		a = append(a, "Zertifikat mit "+strings.ToUpper(v.KeyType)+": ECDSA P-256 (Caddy-Standard) ist schneller und bietet dieselbe Sicherheit; key_type entfernen.")

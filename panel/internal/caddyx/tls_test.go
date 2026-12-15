@@ -143,3 +143,16 @@ func TestTLSAudit(t *testing.T) {
 		}
 	}
 }
+
+func TestTLSAuditHSTSHeader(t *testing.T) {
+	// adapted by Caddy from a site with header { Strict-Transport-Security … }
+	// in a subroute, one without, one with max-age=0
+	cfg := []byte(`{"admin":{"disabled":true},"logging":{"logs":{"default":{"exclude":["http.log.access.log0"]},"log0":{"encoder":{"format":"json"},"include":["http.log.access.log0"]}}},"apps":{"http":{"servers":{"srv0":{"listen":[":443"],"routes":[{"match":[{"host":["password.send.nrw"]}],"handle":[{"handler":"subroute","routes":[{"handle":[{"handler":"sentinel"},{"handler":"headers","response":{"deferred":true,"delete":["Server"],"set":{"Referrer-Policy":["strict-origin-when-cross-origin"],"Strict-Transport-Security":["max-age=31536000; includeSubDomains"],"X-Content-Type-Options":["nosniff"],"X-Frame-Options":["SAMEORIGIN"]}}},{"encodings":{"gzip":{},"zstd":{}},"handler":"encode","prefer":["zstd","gzip"]},{"handler":"reverse_proxy","upstreams":[{"dial":"localhost:9900"}]}]}]}],"terminal":true},{"match":[{"host":["ohne.send.nrw"]}],"handle":[{"handler":"subroute","routes":[{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"localhost:9901"}]}]}]}],"terminal":true},{"match":[{"host":["aus.send.nrw"]}],"handle":[{"handler":"subroute","routes":[{"handle":[{"handler":"subroute","routes":[{"handle":[{"handler":"headers","response":{"set":{"Strict-Transport-Security":["max-age=0"]}}}]}]}],"match":[{"path":["/x*"]}]},{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"localhost:9902"}]}]}]}],"terminal":true}],"tls_connection_policies":[{"match":{"sni":["password.send.nrw"]},"curves":["x25519mlkem768"],"protocol_min":"tls1.3"},{}],"logs":{"logger_names":{"password.send.nrw":["log0"]},"skip_hosts":["aus.send.nrw","ohne.send.nrw"]}}}}}}`)
+	got := map[string]bool{}
+	for _, s := range TLSAudit(cfg).Sites {
+		got[s.Hosts[0]] = s.HSTSHeader
+	}
+	if !got["password.send.nrw"] || got["ohne.send.nrw"] || got["aus.send.nrw"] || len(got) != 3 {
+		t.Fatalf("%v", got)
+	}
+}

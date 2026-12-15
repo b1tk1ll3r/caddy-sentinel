@@ -292,8 +292,16 @@ export function empty(title, text, action) {
 }
 
 export function tabs(items, active, onChange) {
-  return el('div.tabs', { role: 'tablist' }, items.map(([key, label]) =>
-    el('button.tab' + (key === active ? '.active' : ''), { role: 'tab', 'aria-selected': key === active ? 'true' : 'false', onclick: () => onChange(key) }, label)));
+  // the bar marks the clicked tab itself: many pages redraw only the body
+  const select = (bar, btn) => {
+    for (const b of bar.querySelectorAll(':scope > .tab')) {
+      b.classList.toggle('active', b === btn);
+      b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
+    }
+  };
+  const bar = el('div.tabs', { role: 'tablist' }, items.map(([key, label]) =>
+    el('button.tab' + (key === active ? '.active' : ''), { role: 'tab', 'aria-selected': key === active ? 'true' : 'false', onclick: (e) => { select(bar, e.currentTarget); onChange(key); } }, label)));
+  return bar;
 }
 
 export function field(label, input, hint) {

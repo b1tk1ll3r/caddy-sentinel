@@ -2,6 +2,13 @@
 
 Format: je Version ein Abschnitt `## vX.Y.Z`; der Release-Workflow übernimmt ihn als Release-Notizen.
 
+## v1.10.2
+
+### Behoben
+
+- **TLS & Verschlüsselung – HSTS „aus“, obwohl die Site HSTS sendet:** Die Übersicht prüfte nur die Sentinel-Policy. Jetzt zählt auch `Strict-Transport-Security` aus der `header`-Direktive der Site, auch in `handle`/`route`-Blöcken, also z. B. die HSTS-Einstellung des Site-Formulars. Die Spalte zeigt „an (Policy)“ oder „an (Site)“, `max-age=0` zählt als aus.
+- **Reiter zeigten den falschen aktiven Reiter**, z. B. unter *Angreifer*: Die Reiterleiste markiert den angeklickten Reiter jetzt selbst, auf allen Seiten.
+
 ## v1.10.1
 
 ### Behoben

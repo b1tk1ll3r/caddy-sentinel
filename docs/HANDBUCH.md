@@ -3427,7 +3427,7 @@ Aufruf: *Schutz › TLS & Verschlüsselung*. Die Seite zeigt je Site, wie Caddy 
 | Einstellung | **ML-KEM + klassisch** (Caddy-Standard), **Nur Post-Quanten** (TLS 1.3 mit X25519MLKEM768, Clients ohne ML-KEM scheitern beim Verbindungsaufbau), **Nur klassisch** (`curves` ohne `x25519mlkem768` – rot), **Kein HTTPS** |
 | Verbindungen | Balken: grün ML-KEM, gelb klassisch, rot HTTP |
 | TLS-Version / Schlüsselaustausch | die häufigsten Kombinationen, z. B. `1.3/X25519MLKEM768`, `1.2/X25519` |
-| HSTS | ob die Policy der Site `Strict-Transport-Security` sendet (Link zum Reiter „Header“) |
+| HSTS | ob die Site `Strict-Transport-Security` sendet: „an (Policy)“ über die Sentinel-Policy (Reiter „Header“), „an (Site)“ über die `header`-Direktive der Site (z. B. aus dem Site-Formular, „Optionen“). `max-age=0` zählt als aus. „aus“ verlinkt auf die Policy. |
 | Hinweise | was die Site sicherer machen würde: ML-KEM wieder anbieten, „Nur Post-Quanten“ möglich (alle Verbindungen nutzten bereits ML-KEM), HSTS einschalten, RSA-Zertifikat durch ECDSA ersetzen |
 
 **Einstellung ändern** (Rolle Bearbeiter oder Administrator):

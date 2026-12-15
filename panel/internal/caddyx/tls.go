@@ -31,6 +31,8 @@ type SiteTLS struct {
 	Curves      []string `json:"curves,omitempty"`       // explicit key exchanges ("" = Caddy's default)
 	ProtocolMin string   `json:"protocol_min,omitempty"` // explicit minimum TLS version
 	KeyType     string   `json:"key_type,omitempty"`     // explicit certificate key type (ACME)
+	// the site itself sends Strict-Transport-Security (header directive)
+	HSTSHeader bool `json:"hsts_header,omitempty"`
 }
 
 // UpstreamTLS describes the TLS of a reverse proxy to an https backend.
@@ -99,9 +101,24 @@ func TLSAudit(cfg json.RawMessage) TLSReport {
 	if httpPort == 0 {
 		httpPort = 80
 	}
+	// HSTS set by the sites themselves ("header" directive)
+	hsts := map[string]bool{}
+	for _, srv := range c.Apps.HTTP.Servers {
+		for _, raw := range srv.Routes {
+			var r route
+			if json.Unmarshal(raw, &r) != nil || !handlesHSTS(r.Handle, 0) {
+				continue
+			}
+			for _, m := range r.Match {
+				for _, h := range m.Host {
+					hsts[h] = true
+				}
+			}
+		}
+	}
 	for _, s := range SitesFromJSON(cfg) {
 		srv := c.Apps.HTTP.Servers[s.Server]
-		st := SiteTLS{Server: s.Server, Hosts: s.Hosts, Mode: TLSModeHTTP}
+		st := SiteTLS{Server: s.Server, Hosts: s.Hosts, Mode: TLSModeHTTP, HSTSHeader: hsts[s.Hosts[0]]}
 		// TLS: explicit connection policies, or Caddy's automatic HTTPS
 		// (host names, not on the HTTP port, not switched off or skipped)
 		auto := s.Hosts[0] != "*" && !listensOn(srv.Listen, httpPort) &&
@@ -207,6 +224,42 @@ func hostMatches(names []string, host string) bool {
 		if strings.HasPrefix(n, "*.") {
 			rest := strings.TrimPrefix(n, "*")
 			if strings.HasSuffix(host, rest) && !strings.Contains(strings.TrimSuffix(host, rest), ".") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// handlesHSTS: a headers handler in these handlers (or their subroutes)
+// sets or adds Strict-Transport-Security on responses.
+func handlesHSTS(hs []json.RawMessage, depth int) bool {
+	if depth > 12 {
+		return false
+	}
+	for _, raw := range hs {
+		var h struct {
+			Handler  string  `json:"handler"`
+			Routes   []route `json:"routes"`
+			Response *struct {
+				Set map[string][]string `json:"set"`
+				Add map[string][]string `json:"add"`
+			} `json:"response"`
+		}
+		if json.Unmarshal(raw, &h) != nil {
+			continue
+		}
+		if h.Handler == "headers" && h.Response != nil {
+			for _, m := range []map[string][]string{h.Response.Set, h.Response.Add} {
+				for k, v := range m {
+					if strings.EqualFold(k, "Strict-Transport-Security") && len(v) > 0 && strings.Contains(strings.ToLower(v[0]), "max-age=") && !strings.Contains(strings.ReplaceAll(strings.ToLower(v[0]), " ", ""), "max-age=0") {
+						return true
+					}
+				}
+			}
+		}
+		for _, r := range h.Routes {
+			if handlesHSTS(r.Handle, depth+1) {
 				return true
 			}
 		}

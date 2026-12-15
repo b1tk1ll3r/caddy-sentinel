@@ -105,7 +105,7 @@ export async function render(root, params, scope, q) {
             s.protocol_min ? el('div', null, el('small.mono', null, 'ab ' + s.protocol_min)) : null),
           el('td', null, share(s)),
           el('td', null, labels(s.by_tls)),
-          el('td', null, s.mode === 'http' || !named ? '–' : s.hsts ? el('span.badge.ok', null, 'an') : el('a', { href: '#/policies/' + s.policy + '?tab=headers' }, el('span.badge.warn', null, 'aus'))),
+          el('td', null, s.mode === 'http' || !named ? '–' : s.hsts ? el('span.badge.ok', { title: s.hsts_by === 'site' ? 'Die Site setzt Strict-Transport-Security selbst (header-Direktive)' : 'Über die Sentinel-Policy „' + s.policy + '“ (Header)' }, s.hsts_by === 'site' ? 'an (Site)' : 'an (Policy)') : el('a', { href: '#/policies/' + s.policy + '?tab=headers' }, el('span.badge.warn', null, 'aus'))),
           el('td', { style: { maxWidth: '360px' } }, (s.advice || []).map(a => el('div', null, el('small', null, '• ' + a)))),
           can('config') ? el('td.right', null, named && s.mode !== 'http' ? (s.mode === 'pq_only'
             ? el('button.btn.sm', { onclick: () => change(s, 'hybrid') }, 'Standard …')
