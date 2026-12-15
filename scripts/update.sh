@@ -472,7 +472,7 @@ fetch() {
 # ungeprüft). Muss scripts/release-signing.pub
 # entsprechen (die CI prüft das). Ist ein Schlüssel bekannt, ist eine
 # gültige Signatur Pflicht; abschalten nur mit --skip-signature.
-RELEASE_SIGNING_PUBKEY=''
+RELEASE_SIGNING_PUBKEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDMtFHfOAoQ+Lc5N9C1jpnfPcK3XDQAleXIHnHsHGpy4 caddy-sentinel-release'
 SIG_NAMESPACE=caddy-sentinel-release
 
 # signing_keys: eingebauter Schlüssel, sonst der bei einer früheren
