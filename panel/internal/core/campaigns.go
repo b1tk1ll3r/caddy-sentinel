@@ -36,6 +36,7 @@ type Campaign struct {
 	Requests  int64          `json:"requests"`
 	Countries map[string]int `json:"countries"`
 	Banned    int            `json:"banned"`
+	Firewall  int            `json:"firewall"` // marked "always block" by this group
 	Paths     []string       `json:"paths,omitempty"`
 	// Hash identifies the members: an action names the hash it was shown,
 	// a group that changed since needs a new confirmation (audit M-07).
@@ -277,6 +278,15 @@ func (s *Server) handleCampaigns(w http.ResponseWriter, r *http.Request) {
 	if len(cs) > 300 {
 		cs = cs[:300]
 	}
+	notes := make([]string, 0, len(cs))
+	for _, c := range cs {
+		notes = append(notes, campaignNote(c))
+	}
+	if fw, err := s.e.Store.ThreatBlockCountsByNote(notes); err == nil {
+		for _, c := range cs {
+			c.Firewall = fw[campaignNote(c)]
+		}
+	}
 	writeJSON(w, 200, map[string]any{"campaigns": cs, "counts": counts})
 }
 
@@ -287,7 +297,7 @@ func (s *Server) handleCampaignAct(w http.ResponseWriter, r *http.Request) {
 		Kind    string `json:"kind"`
 		Key     string `json:"key"`
 		Days    int    `json:"days"`
-		Action  string `json:"action"` // ban | ban_net | firewall
+		Action  string `json:"action"` // ban | ban_net | firewall | unfirewall
 		Seconds int    `json:"seconds"`
 		Hash    string `json:"hash"` // members the user confirmed
 	}
@@ -313,13 +323,14 @@ func (s *Server) handleCampaignAct(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "Gruppe nicht (mehr) vorhanden")
 		return
 	}
-	if req.Hash == "" || req.Hash != c.Hash {
+	// taking back needs no confirmed member list: it only removes markings
+	if req.Action != "unfirewall" && (req.Hash == "" || req.Hash != c.Hash) {
 		writeErr(w, 409, fmt.Sprintf("Die Gruppe hat sich seit der Anzeige geändert (jetzt %d Adressen) – bitte neu laden und erneut prüfen", c.IPs))
 		return
 	}
 	u := userFrom(r)
 	by := u.Username
-	label := map[string]string{"attack": "Angriff", "paths": "Pfadmuster", "ua": "User-Agent", "net": "Netz", "asn": "AS"}[c.Kind] + " " + truncateStr(c.Label, 80)
+	label := campaignLabel(c)
 	w.Header().Set(auditOutcomeHeader, req.Action+": "+label+fmt.Sprintf(" (%d Adressen, Stand %s)", c.IPs, c.Hash))
 	switch req.Action {
 	case "ban":
@@ -359,17 +370,33 @@ func (s *Server) handleCampaignAct(w http.ResponseWriter, r *http.Request) {
 			}
 			ips = append(ips, ip)
 		}
-		if err := s.e.Store.SetThreatManualMany(ips, "block", "Kampagne "+label, by, time.Now().Unix()); err != nil {
+		if err := s.e.Store.SetThreatManualMany(ips, "block", campaignNote(c), by, time.Now().Unix()); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
 		res.Count = len(ips)
 		s.e.bumpExport()
 		writeJSON(w, 200, map[string]any{"ok": true, "count": res.Count, "skipped": res.Skipped})
+	case "unfirewall":
+		n, err := s.e.Store.ClearThreatBlockByNote(campaignNote(c), by, time.Now().Unix())
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		s.e.bumpExport()
+		writeJSON(w, 200, map[string]any{"ok": true, "count": n})
 	default:
-		writeErr(w, 400, "Aktion: ban, ban_net oder firewall")
+		writeErr(w, 400, "Aktion: ban, ban_net, firewall oder unfirewall")
 	}
 }
+
+func campaignLabel(c *Campaign) string {
+	return map[string]string{"attack": "Angriff", "paths": "Pfadmuster", "ua": "User-Agent", "net": "Netz", "asn": "AS"}[c.Kind] + " " + truncateStr(c.Label, 80)
+}
+
+// campaignNote: the note "always block" gets from a group – it finds them
+// again for taking back.
+func campaignNote(c *Campaign) string { return "Kampagne " + campaignLabel(c) }
 
 func init() {
 	patternCap["POST /api/threats/campaigns/act"] = "firewall"

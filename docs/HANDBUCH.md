@@ -2006,7 +2006,7 @@ Erstsichtungen werden ab dem Update auf v1.5.0 aufgezeichnet. In der ersten Woch
 
 **Angreifer**
 
-Die Liste ist durchsuchbar nach IP, Land, Netzbetreiber, Regel und rDNS. Sie lässt sich nach Zeitraum, Score und „immer/nie sperren“ filtern. Mit „Firewall …“ setzt du eine Adresse für die Firewall-Listen auf „immer sperren“ oder „nie sperren“ (Rolle Bearbeiter oder Administrator; „immer sperren“ prüft dieselben Schutzregeln wie eine manuelle Sperre).
+Die Liste ist durchsuchbar nach IP, Land, Netzbetreiber, Regel und rDNS. Sie lässt sich nach Zeitraum, Score und „immer/nie sperren“ filtern. Mit „Firewall …“ setzt du eine Adresse für die Firewall-Listen auf „immer sperren“ oder „nie sperren“ (Rolle Bearbeiter oder Administrator; „immer sperren“ prüft dieselben Schutzregeln wie eine manuelle Sperre). „automatisch“ nimmt die Markierung zurück. Ist der Filter „immer sperren“ oder „nie sperren“ gewählt, setzt „Bei allen … angezeigten auf „automatisch““ alle angezeigten Adressen auf einmal zurück. Direkt aufrufbar ist diese Ansicht über `#/threats?tab=list&manual=block`.
 
 **Kampagnen**
 
@@ -2024,7 +2024,8 @@ Je Gruppe gibt es drei Aktionen (Rolle Bearbeiter oder Administrator):
 
 - „Alle sperren“: in Caddy, mit wählbarer Dauer (bis 365 Tage)
 - „Netz sperren“: nur bei Netzblöcken
-- „Auf Firewall-Listen“: alle Adressen der Gruppe auf „immer sperren“
+- „Auf Firewall-Listen“: alle Adressen der Gruppe auf „immer sperren“. Die Karte zeigt danach „N auf den Firewall-Listen“.
+- „Von Firewall-Listen nehmen (N)“: setzt die Adressen, die diese Gruppe auf „immer sperren“ gesetzt hat, wieder auf „automatisch“. Von Hand markierte Adressen bleiben unverändert.
 
 Für jede Adresse gelten dieselben Prüfungen wie bei einer manuellen Sperre: nie die eigene Adresse, „Nie sperren“, vertrauenswürdige Netze, befristete Freigaben, öffentliche DNS-Resolver und Adressen der Caddy-Instanzen und des Panels; Netze größer als /16 bzw. /32 nur als Administrator. Was ausgelassen wurde, meldet die Aktion mit Grund. Gespeichert wird alles in einer Transaktion – ganz oder gar nicht.
 

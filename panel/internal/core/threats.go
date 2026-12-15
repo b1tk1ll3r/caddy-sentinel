@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -528,6 +529,7 @@ func (s *Server) threatRoutes(m *http.ServeMux) {
 	m.HandleFunc("PUT /api/threats/settings", s.admin(s.handleThreatSettingsSave))
 	m.HandleFunc("GET /api/threats/ip/{ip}", s.auth(s.handleThreat))
 	m.HandleFunc("PUT /api/threats/ip/{ip}/manual", s.auth(s.handleThreatManual))
+	m.HandleFunc("POST /api/threats/manual/clear", s.auth(s.handleThreatManualClear))
 	m.HandleFunc("GET /api/threats/rules/{id}", s.auth(s.handleWebRule))
 }
 
@@ -621,6 +623,39 @@ func (s *Server) handleThreat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"threat": s.threatViews([]*store.Threat{t})[0]})
 }
 
+// handleThreatManualClear: POST /api/threats/manual/clear {ips} – removes
+// "always block"/"never block" from several addresses at once.
+func (s *Server) handleThreatManualClear(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IPs []string `json:"ips"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if len(req.IPs) == 0 || len(req.IPs) > 5000 {
+		writeErr(w, 400, "1 bis 5000 Adressen")
+		return
+	}
+	ips := make([]string, 0, len(req.IPs))
+	for _, x := range req.IPs {
+		a, err := netip.ParseAddr(strings.TrimSpace(x))
+		if err != nil {
+			writeErr(w, 400, "ungültige IP: "+x)
+			return
+		}
+		ips = append(ips, a.Unmap().String())
+	}
+	n, err := s.e.Store.ClearThreatManualMany(ips, userFrom(r).Username, time.Now().Unix())
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	s.e.bumpExport()
+	w.Header().Set(auditOutcomeHeader, fmt.Sprintf("Markierung von %d Adressen entfernt", n))
+	writeJSON(w, 200, map[string]any{"ok": true, "count": n})
+}
+
 func (s *Server) handleThreatManual(w http.ResponseWriter, r *http.Request) {
 	a, err := netip.ParseAddr(r.PathValue("ip"))
 	if err != nil {
@@ -690,6 +725,8 @@ func (s *Server) handleThreatSettingsSave(w http.ResponseWriter, r *http.Request
 
 func init() {
 	patternCap["PUT /api/threats/ip/{ip}/manual"] = "firewall"
+	patternCap["POST /api/threats/manual/clear"] = "firewall"
+	auditLabels["POST /api/threats/manual/clear"] = "Firewall-Listen: Markierungen entfernt"
 	auditLabels["PUT /api/threats/settings"] = "Angreifer-Historie: Einstellungen gespeichert"
 	auditLabels["PUT /api/threats/ip/{ip}/manual"] = "Firewall-Listen: Eintrag für IP"
 }

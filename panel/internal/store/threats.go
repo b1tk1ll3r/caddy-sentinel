@@ -441,6 +441,63 @@ func (s *Store) SetThreatManualMany(ips []string, manual, note, author string, a
 	})
 }
 
+// ThreatBlockCountsByNote counts the addresses marked "always block" with
+// each of these notes (a campaign writes its name as the note).
+func (s *Store) ThreatBlockCountsByNote(notes []string) (map[string]int, error) {
+	out := map[string]int{}
+	if len(notes) == 0 {
+		return out, nil
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(notes)), ",")
+	args := make([]any, len(notes))
+	for i, n := range notes {
+		args[i] = n
+	}
+	rows, err := s.DB.Query(`SELECT note, COUNT(*) FROM threats WHERE manual='block' AND note IN (`+ph+`) GROUP BY note`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n string
+		var c int
+		if err := rows.Scan(&n, &c); err != nil {
+			return nil, err
+		}
+		out[n] = c
+	}
+	return out, rows.Err()
+}
+
+// ClearThreatBlockByNote takes back "always block" for the addresses that
+// carry this note; other markings (set by hand, "never block") stay.
+func (s *Store) ClearThreatBlockByNote(note, author string, at int64) (int, error) {
+	res, err := s.Exec(`UPDATE threats SET manual='',note='',author=?,manual_at=? WHERE manual='block' AND note=?`, author, at, note)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// ClearThreatManualMany removes the marking (always/never block) of several
+// addresses.
+func (s *Store) ClearThreatManualMany(ips []string, author string, at int64) (int, error) {
+	n := 0
+	err := s.Tx(context.Background(), func(tx *sql.Tx) error {
+		for _, ip := range ips {
+			res, err := tx.Exec(`UPDATE threats SET manual='',note='',author=?,manual_at=? WHERE ip=? AND manual<>''`, author, at, ip)
+			if err != nil {
+				return err
+			}
+			k, _ := res.RowsAffected()
+			n += int(k)
+		}
+		return nil
+	})
+	return n, err
+}
+
 // SetThreatResearch stores the result of the scanner check.
 func (s *Store) SetThreatResearch(ip, rdns, research, kind string, at int64) error {
 	_, err := s.Exec(`UPDATE threats SET rdns=?,research=?,research_kind=?,checked=? WHERE ip=?`, rdns, research, kind, at, ip)

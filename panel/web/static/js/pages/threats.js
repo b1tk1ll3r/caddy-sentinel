@@ -109,7 +109,7 @@ function threatTable(ts, { compact = false, onChange } = {}) {
 
 async function list(body, scope) {
   const qp = new URLSearchParams(location.hash.split('?')[1] || '');
-  const f = { days: 30, sort: 'last', q: qp.get('q') || '', manual: '', min_score: 0, offset: 0 };
+  const f = { days: 30, sort: 'last', q: qp.get('q') || '', manual: ['block', 'allow'].includes(qp.get('manual')) ? qp.get('manual') : '', min_score: 0, offset: 0 };
   const out = el('div');
   const load = async (more) => {
     if (!more) f.offset = 0;
@@ -118,10 +118,20 @@ async function list(body, scope) {
     out._rows = rows;
     mount(out, rows.length ? [threatTable(rows, { onChange: () => load() }),
       el('div.row', { style: { marginTop: '8px' } }, el('small.muted', null, `${fmtInt(rows.length)} von ${fmtInt(d.total)}`),
-        rows.length < d.total ? el('button.btn.sm', { onclick: () => { f.offset = rows.length; load(true).catch(errToast); } }, 'Weitere laden') : null)]
+        rows.length < d.total ? el('button.btn.sm', { onclick: () => { f.offset = rows.length; load(true).catch(errToast); } }, 'Weitere laden') : null,
+        f.manual && can('firewall') ? el('button.btn.sm', { style: { marginLeft: 'auto' }, onclick: () => clearShown(rows) }, `Bei allen ${fmtInt(rows.length)} angezeigten auf „automatisch“`) : null)]
       : empty('Keine Einträge', f.q ? 'Kein Treffer für die Suche.' : 'Die Historie füllt sich, sobald das IDS verdächtige Adressen sieht.'));
   };
   const reload = debounce(() => load().catch(errToast), 300);
+  const clearShown = async (rows) => {
+    const what = f.manual === 'block' ? '„immer sperren“' : '„nie sperren“';
+    if (!await confirmDialog('Markierung zurücknehmen', `${fmtInt(rows.length)} angezeigte Adressen verlieren ${what} und gehen zurück auf „automatisch“ – auf den Firewall-Listen stehen sie dann nur noch, wenn ihr Score es verlangt.`, 'Zurücknehmen', 'primary')) return;
+    try {
+      const r = await post('/threats/manual/clear', { ips: rows.map(t => t.ip) });
+      toast(`${fmtInt(r.count)} Adressen auf „automatisch“ gesetzt`, 'ok');
+      load().catch(errToast);
+    } catch (e) { errToast(e); }
+  };
   mount(body,
     el('p.muted', null, 'Jede Adresse, die das IDS verdächtig fand – mit dem höchsten Score, den sie erreicht hat, und den erkannten Angriffen. Die Historie bleibt nach Ablauf von Sperren erhalten und speist die Firewall-Listen und Kampagnen.'),
     el('div.row.filters', { style: { gap: '8px', flexWrap: 'wrap', marginBottom: '10px' } },
@@ -142,7 +152,7 @@ async function campaigns(body, scope) {
   const banDur = [[3600, '1 Stunde'], [86400, '24 Stunden'], [7 * 86400, '7 Tage'], [30 * 86400, '30 Tage'], [0, 'dauerhaft']];
   const act = async (c, action) => {
     let seconds = 86400;
-    if (action !== 'firewall') {
+    if (action !== 'firewall' && action !== 'unfirewall') {
       const sel = { v: 86400 };
       const ok = await new Promise(res => modal(action === 'ban_net' ? 'Netz ' + c.key + ' sperren' : `${c.ips} Adressen sperren`, el('div.stack', null,
         el('p', null, action === 'ban_net' ? 'Sperrt das ganze Netz in Caddy (auch Adressen, die noch nicht aufgefallen sind).' : 'Sperrt alle Adressen dieser Gruppe in Caddy. Geschützte Adressen (nie sperren, vertrauenswürdig) bleiben ausgenommen.'),
@@ -151,11 +161,15 @@ async function campaigns(body, scope) {
       }));
       if (!ok) return;
       seconds = sel.v;
-    } else if (!await confirmDialog('Auf die Firewall-Listen', `${c.ips} Adressen werden als „immer sperren“ markiert und stehen damit auf allen Firewall-Listen, bis du es zurücknimmst (Angreifer › Firewall …).`, 'Übernehmen', 'primary')) return;
+    } else if (action === 'firewall' && !await confirmDialog('Auf die Firewall-Listen', [
+      `${fmtInt(c.ips)} Adressen werden als „immer sperren“ markiert und stehen damit auf allen Firewall-Listen. `,
+      'Zurücknehmen: hier auf der Karte mit „Von Firewall-Listen nehmen“, oder einzeln bzw. gesammelt im Reiter ',
+      el('a', { href: '#/threats?tab=list&manual=block' }, '„Angreifer“ mit Filter „immer sperren“'), '.'], 'Übernehmen', 'primary')) return;
+    else if (action === 'unfirewall' && !await confirmDialog('Von den Firewall-Listen nehmen', `${fmtInt(c.firewall)} Adressen, die diese Gruppe auf „immer sperren“ gesetzt hat, gehen zurück auf „automatisch“ – sie stehen nur noch auf den Listen, wenn ihr Score es verlangt. Von Hand markierte Adressen bleiben unverändert.`, 'Zurücknehmen', 'primary')) return;
     try {
       const r = await post('/threats/campaigns/act', { kind: c.kind, key: c.key, days: f.days, action, seconds, hash: c.hash });
       const sk = Object.entries(r.skipped || {}).map(([k, n]) => `${n} ${SKIP[k] || k}`).join(', ');
-      toast(`${fmtInt(r.count)} Adressen übernommen` + (sk ? ` – übersprungen: ${sk}` : ''), sk ? 'warn' : 'ok');
+      toast(action === 'unfirewall' ? `${fmtInt(r.count)} Adressen von den Firewall-Listen genommen` : `${fmtInt(r.count)} Adressen übernommen` + (sk ? ` – übersprungen: ${sk}` : ''), sk ? 'warn' : 'ok');
       load();
     } catch (e) { errToast(e); }
   };
@@ -163,7 +177,8 @@ async function campaigns(body, scope) {
     el('div.row', { style: { justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' } },
       el('div', null, el('span.badge', null, KIND[c.kind] || c.kind), ' ', el('b', { style: { wordBreak: 'break-all' } }, c.label), c.cve ? [' ', el('span.badge.bad', null, c.cve)] : null,
         c.detail ? el('div', null, el('small.muted', null, c.detail)) : null),
-      el('div', null, el('b', null, fmtInt(c.ips)), ' Adressen', c.banned ? el('small.muted', null, ` (${fmtInt(c.banned)} gesperrt)`) : null)),
+      el('div', null, el('b', null, fmtInt(c.ips)), ' Adressen', c.banned ? el('small.muted', null, ` (${fmtInt(c.banned)} gesperrt)`) : null,
+        c.firewall ? el('div', null, el('small.muted', null, `${fmtInt(c.firewall)} auf den Firewall-Listen`)) : null)),
     el('div', null, el('small.muted', null, `aktiv ${fmtUnix(c.first)} – ${fmtUnix(c.last)} · max. Score ${fmtInt(c.peak)} · ${fmtInt(c.requests)} Anfragen · `,
       Object.entries(c.countries || {}).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([cc, n]) => [flag(cc), ` ${cc} ${n}  `]))),
     c.paths ? el('details', null, el('summary', null, el('small', null, 'Pfade')), el('pre.mono', { style: { whiteSpace: 'pre-wrap', fontSize: '12px' } }, c.paths.join('\n'))) : null,
@@ -172,7 +187,8 @@ async function campaigns(body, scope) {
     can('firewall') ? el('div.row', { style: { gap: '6px', marginTop: '6px' } },
       el('button.btn.sm.danger', { onclick: () => act(c, 'ban'), disabled: c.ips > 2000 }, 'Alle sperren'),
       c.kind === 'net' ? el('button.btn.sm.danger', { onclick: () => act(c, 'ban_net') }, 'Netz sperren') : null,
-      el('button.btn.sm', { onclick: () => act(c, 'firewall') }, 'Auf Firewall-Listen')) : null));
+      el('button.btn.sm', { onclick: () => act(c, 'firewall') }, 'Auf Firewall-Listen'),
+      c.firewall ? el('button.btn.sm', { onclick: () => act(c, 'unfirewall') }, `Von Firewall-Listen nehmen (${fmtInt(c.firewall)})`) : null) : null));
   const load = async () => {
     const d = await get(`/threats/campaigns?days=${f.days}&kind=${f.kind}`, scope.signal);
     mount(out, d.campaigns.length ? d.campaigns.map(card) : empty('Keine Kampagnen', 'Gruppen entstehen, wenn mehrere Adressen denselben Angriff, dieselben Pfade, denselben User-Agent oder dasselbe Netz teilen.'));

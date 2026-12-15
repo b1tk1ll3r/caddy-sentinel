@@ -2,6 +2,16 @@
 
 Format: je Version ein Abschnitt `## vX.Y.Z`; der Release-Workflow übernimmt ihn als Release-Notizen.
 
+## v1.10.3
+
+### Behoben / verbessert
+
+- **Firewall-Listen zurücknehmen:** Der Dialog „Auf die Firewall-Listen“ verwies vage auf „Angreifer › Firewall …“, also auf jede Adresse einzeln. Neu:
+  - **Auf der Kampagnen-Karte** steht, wie viele Adressen die Gruppe auf die Listen gesetzt hat, mit dem Knopf „Von Firewall-Listen nehmen (N)“. Er setzt nur diese Adressen zurück, von Hand markierte bleiben.
+  - **Im Reiter „Angreifer“** setzt „Bei allen … angezeigten auf „automatisch““ bei gewähltem Filter „immer sperren“ oder „nie sperren“ alle angezeigten Adressen zurück.
+  - Der Dialog erklärt beide Wege und verlinkt direkt die gefilterte Liste (`#/threats?tab=list&manual=block`).
+- **API:** Kampagnen-Aktion `unfirewall`, `POST /api/threats/manual/clear` und in der Kampagnenliste das Feld `firewall`.
+
 ## v1.10.2
 
 ### Behoben

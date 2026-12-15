@@ -348,6 +348,46 @@ func TestCampaignsAndActions(t *testing.T) {
 	if th.Manual != "block" {
 		t.Errorf("manual: %q", th.Manual)
 	}
+	// the list shows how many the group put on the firewall lists
+	var lst struct {
+		Campaigns []Campaign `json:"campaigns"`
+	}
+	_, b = p.do(ed, "GET", "/api/threats/campaigns?days=30", "")
+	_ = json.Unmarshal([]byte(b), &lst)
+	for _, c := range lst.Campaigns {
+		if c.Kind == "net" && c.Key == "45.13.200.0/24" && c.Firewall != 3 {
+			t.Errorf("firewall count %d", c.Firewall)
+		}
+	}
+	// an address marked by hand with another note stays when the group is taken back
+	_ = p.e.Store.SetThreatManual("45.13.200.3", "block", "Ticket 4711", "ed", time.Now().Unix())
+	if c, b = p.do(sup, "POST", "/api/threats/campaigns/act", `{"kind":"net","key":"45.13.200.0/24","action":"unfirewall"}`); c != 403 {
+		t.Errorf("support takes back: %d", c)
+	}
+	if c, b = p.do(ed, "POST", "/api/threats/campaigns/act", `{"kind":"net","key":"45.13.200.0/24","action":"unfirewall"}`); c != 200 || !strings.Contains(b, `"count":2`) {
+		t.Errorf("unfirewall: %d %s", c, b)
+	}
+	if th, _ := p.e.Store.GetThreat("45.13.200.2"); th.Manual != "" {
+		t.Errorf("not taken back: %q", th.Manual)
+	}
+	if th, _ := p.e.Store.GetThreat("45.13.200.3"); th.Manual != "block" || th.Note != "Ticket 4711" {
+		t.Errorf("hand-made marking lost: %+v", th)
+	}
+	// bulk clear from the list
+	if c, b = p.do(ed, "POST", "/api/threats/manual/clear", `{"ips":["45.13.200.3","::ffff:45.13.200.2"]}`); c != 200 || !strings.Contains(b, `"count":1`) {
+		t.Errorf("clear: %d %s", c, b)
+	}
+	if th, _ := p.e.Store.GetThreat("45.13.200.3"); th.Manual != "" {
+		t.Errorf("not cleared: %q", th.Manual)
+	}
+	for _, bad := range []string{`{"ips":[]}`, `{"ips":["kaputt"]}`} {
+		if c, _ := p.do(ed, "POST", "/api/threats/manual/clear", bad); c != 400 {
+			t.Errorf("accepted %s: %d", bad, c)
+		}
+	}
+	if c, _ := p.do(view, "POST", "/api/threats/manual/clear", `{"ips":["45.13.200.3"]}`); c != 403 {
+		t.Errorf("viewer clears: %d", c)
+	}
 }
 
 func TestAgentGaps(t *testing.T) {
